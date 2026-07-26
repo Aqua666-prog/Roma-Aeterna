@@ -235,6 +235,8 @@ def _route_module(ctx: dict, event_type: str) -> Any:
         "marriage": ctx.get("DYNASTIES"),
         "spouse": ctx.get("DYNASTIES"),
         "dynasty": ctx.get("DYNASTIES"),
+        "conquest": ctx.get("CONQUEST"),
+        "region": ctx.get("REGION_EVENTS"),
     }.get(prefix)
 
 

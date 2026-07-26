@@ -11,9 +11,15 @@
     ensure_state(player, ctx=None)
     process_turn(player, ctx=None)
     request_marriage(player, power_key, ctx=None)
+    marriage_candidates(player, power_key, ctx=None)
+    get_marriage_contract(player, ctx=None)
+    get_children(player, ctx=None)
     handle_council_event(player, event, ctx, ui)
     expire_council_event(player, event, ctx)
     open_menu(player, ctx=None)
+
+Auxilia Coniugis открываются из династического меню через отдельный модуль
+roma_auxilia_coniugis.py.
 """
 from __future__ import annotations
 
@@ -24,8 +30,8 @@ import textwrap
 import uuid
 from typing import Any
 
-MODULE_VERSION = "1.1.0-consilium-reginae"
-SCHEMA_VERSION = 2
+MODULE_VERSION = "2.1.0-auxilia-coniugis-link"
+SCHEMA_VERSION = 3
 MAX_HISTORY = 240
 
 
@@ -245,6 +251,191 @@ def _nation(ctx: dict, key: str) -> dict:
         except Exception: pass
     return {"name": key, "marriage_bonus": "династический союз"}
 
+
+
+
+def _rulers_module(ctx: dict) -> Any:
+    module = ctx.get("RULERS")
+    if module is not None: return module
+    try:
+        import roma_rulers as module  # type: ignore
+        return module
+    except Exception:
+        return None
+
+
+def _ai_module(ctx: dict) -> Any:
+    module = ctx.get("AI_CIVILIZATION")
+    if module is not None: return module
+    try:
+        import roma_ai_civilization as module  # type: ignore
+        return module
+    except Exception:
+        return None
+
+
+def _candidate_from_person(person: dict, power: str) -> dict:
+    role = str(person.get("dynastic_role") or person.get("relation") or "relative")
+    honor = _clamp(person.get("honor", 60), 0, 100, 60)
+    popularity = _clamp(person.get("popularity", 60), 0, 100, 60)
+    intrigue = _clamp(person.get("intrigue", 60), 0, 100, 60)
+    stewardship = _clamp(person.get("stewardship", 60), 0, 100, 60)
+    diplomacy = _clamp(person.get("diplomacy", 60), 0, 100, 60)
+    martial = _clamp(person.get("martial", 50), 0, 100, 50)
+    courage = _clamp(person.get("courage", 55), 0, 100, 55)
+    ambition = _clamp(person.get("ambition", 55), 0, 100, 55)
+    intellect = _clamp((diplomacy + stewardship + intrigue + martial) // 4 + 12, 0, 100, 70)
+    compassion = _clamp((honor + popularity + (100 - _clamp(person.get("cruelty", 35), 0, 100, 35))) // 3, 0, 100, 65)
+    if role == "sovereign":
+        question = "Согласится ли Рим на союз двух самостоятельных властей, а не на поглощение моего дома?"
+    elif role == "heir":
+        question = "Что станет с моими правами на престол родины, если я войду в римский дом?"
+    else:
+        question = "Будет ли мой род уважён после брака так же, как до него?"
+    traits = []
+    if diplomacy >= 78: traits.append("красноречивая")
+    if intrigue >= 78: traits.append("проницательная")
+    if stewardship >= 78: traits.append("распорядительная")
+    if ambition >= 78: traits.append("амбициозная")
+    if compassion >= 78: traits.append("милосердная")
+    if courage >= 78: traits.append("смелая")
+    if not traits: traits = ["династически воспитанная", "осторожная"]
+    homeland_loyalty = 96 if role in {"sovereign", "heir"} else 82
+    return {
+        "name": str(person.get("name", "Династ")),
+        "house": str(person.get("dynasty") or "неизвестный дом"),
+        "age": _i(person.get("age", 24), 24, 16, 90),
+        "traits": traits[:5],
+        "intellect": intellect,
+        "diplomacy": diplomacy,
+        "intrigue": intrigue,
+        "stewardship": stewardship,
+        "ambition": ambition,
+        "compassion": compassion,
+        "homeland_loyalty": homeland_loyalty,
+        "question": question,
+        "power": power,
+        "historical": bool(person.get("historical", False)),
+        "dynastic_role": role,
+        "source_person_id": person.get("source_person_id") or person.get("id"),
+        "legitimacy": _clamp(person.get("legitimacy", 65), 0, 100, 65),
+        "martial": martial,
+        "agenda": ("сохранить суверенитет родного престола через союз с Римом" if role == "sovereign" else "защитить наследственные права своего дома" if role == "heir" else "укрепить положение родного дома при римском дворе"),
+    }
+
+
+def _ruler_candidates(player: Any, power: str, ctx: dict) -> list[dict]:
+    module = _rulers_module(ctx)
+    if module is None or not hasattr(module, "get_marriage_candidates"):
+        return []
+    try:
+        persons = module.get_marriage_candidates(player, power, ctx, sex="female")
+    except Exception:
+        return []
+    return [_candidate_from_person(x, power) for x in persons if isinstance(x, dict)]
+
+
+def _red_lines(candidate: dict) -> list[str]:
+    role = str(candidate.get("dynastic_role", "relative"))
+    lines = ["не вести войну против её родины без попытки переговоров"]
+    if role in {"sovereign", "heir"}: lines.append("не отменять её наследственные права без отдельного соглашения")
+    if _i(candidate.get("homeland_loyalty", 80), 80) >= 85: lines.append("не казнить членов её правящего дома без чрезвычайной причины")
+    if _i(candidate.get("compassion", 60), 60) >= 75: lines.append("не проводить массовые репрессии в её родной державе")
+    return lines
+
+
+def _marriage_terms(player: Any, power: str, candidate: dict, ctx: dict) -> dict:
+    row = _dict(_dict(getattr(player, "diplomacy", {})).get(power))
+    ai = _ai_module(ctx); treasury = 180
+    if ai is not None and hasattr(ai, "get_power_state"):
+        try: treasury = _i(_dict(ai.get_power_state(player, power, ctx)).get("treasury", 180), 180, 0)
+        except Exception: pass
+    role = str(candidate.get("dynastic_role", "relative"))
+    base = 18 + _i(candidate.get("stewardship", 60), 60) // 8 + _i(candidate.get("legitimacy", 60), 60) // 10
+    if role == "sovereign": base += 25
+    elif role == "heir": base += 18
+    dowry = min(max(15, base), max(15, treasury // 5), 120)
+    claim = 65 if role == "sovereign" else 55 if role == "heir" else 30
+    return {
+        "dowry_gold": dowry,
+        "non_aggression_turns": 12,
+        "claim_strength": claim,
+        "residence": "Roma",
+        "homeland_status": "сохраняет принадлежность к родному дому",
+        "succession_clause": ("дети сохраняют сильную претензию через мать" if role in {"sovereign", "heir"} else "дети получают вторичную династическую претензию"),
+        "red_lines": _red_lines(candidate),
+        "minimum_disposition": 30 if role == "relative" else 38,
+        "minimum_trust": 18 if role == "relative" else 25,
+        "disposition_at_offer": _i(row.get("disposition", 50), 50),
+        "trust_at_offer": _i(row.get("trust", 40), 40),
+    }
+
+
+def _register_marriage_with_rulers(player: Any, spouse: dict, contract: dict, ctx: dict) -> None:
+    module = _rulers_module(ctx)
+    if module is None or not hasattr(module, "register_roman_marriage"): return
+    person_id = str(spouse.get("source_person_id") or "")
+    if not person_id: return
+    try: module.register_roman_marriage(player, spouse.get("power"), person_id, ctx, contract=contract)
+    except Exception: pass
+
+
+def _register_child_claim(player: Any, child: dict, spouse: dict, ctx: dict) -> None:
+    module = _rulers_module(ctx)
+    if module is None or not hasattr(module, "register_roman_child_claim"): return
+    try: module.register_roman_child_claim(player, spouse.get("power"), child, ctx)
+    except Exception: pass
+
+
+def _schedule_pregnancy(player: Any, spouse: dict, ctx: dict, *, forced: bool = False) -> bool:
+    state = ensure_state(player, ctx)
+    if state.get("pregnancy") or _i(spouse.get("age", 24), 24) > 44 or _i(spouse.get("children", 0), 0) >= 6:
+        return False
+    chance = 0.18 + _clamp(spouse.get("trust", 60), 0, 100, 60) / 500 + _clamp(spouse.get("opinion", 65), 0, 100, 65) / 600
+    if not forced and random.random() >= chance: return False
+    turn = _i(getattr(player, "turn", 1), 1)
+    state["pregnancy"] = {"started_turn": turn, "due_turn": turn + random.randint(2, 3), "mother_id": spouse.get("id")}
+    _record(player, ctx, "Ожидается ребёнок", f"Дом {spouse.get('house')} и римский правящий дом ожидают наследника.", spouse.get("power"), "good")
+    return True
+
+
+_ROMAN_CHILD_NAMES = {
+    "male": ["Marcus", "Lucius", "Gaius", "Titus", "Publius", "Quintus", "Aulus"],
+    "female": ["Julia", "Cornelia", "Aurelia", "Claudia", "Livia", "Tullia", "Valeria"],
+}
+
+
+def _birth_child(player: Any, spouse: dict, ctx: dict) -> dict:
+    state = ensure_state(player, ctx); turn = _i(getattr(player, "turn", 1), 1)
+    sex = "female" if random.random() < 0.48 else "male"
+    name = random.choice(_ROMAN_CHILD_NAMES[sex])
+    contract = _dict(state.get("marriage_contract")); role = str(spouse.get("dynastic_role", "relative"))
+    claim_strength = _i(contract.get("claim_strength", 30), 30, 0, 100)
+    child = {
+        "id": "ROM-" + uuid.uuid4().hex[:10], "name": name, "sex": sex,
+        "born_turn": turn, "mother": spouse.get("name"), "mother_id": spouse.get("source_person_id"),
+        "maternal_house": spouse.get("house"), "maternal_power": spouse.get("power"),
+        "legitimacy": _clamp(62 + spouse.get("influence", 0) // 3 + spouse.get("trust", 0) // 5, 0, 100, 75),
+        "claim_strength": claim_strength,
+        "foreign_claims": [{"power": spouse.get("power"), "house": spouse.get("house"), "strength": claim_strength, "through": role}],
+    }
+    state.setdefault("children", []).append(child); state["children"] = state["children"][-20:]
+    state.setdefault("heirs", []).append(dict(child)); state["heirs"] = state["heirs"][-20:]
+    state.setdefault("claims", []).append({"child_id": child["id"], "power": spouse.get("power"), "strength": claim_strength, "status": "latent"})
+    state["claims"] = state["claims"][-60:]
+    spouse["children"] = _i(spouse.get("children", 0), 0) + 1
+    state["pregnancy"] = None
+    _register_child_claim(player, child, spouse, ctx)
+    _record(player, ctx, "Рождение в правящем доме", f"Родился ребёнок {name}; через дом {spouse.get('house')} он получает династическую претензию на державу {_nation(ctx, spouse.get('power')).get('name', spouse.get('power'))}.", spouse.get("power"), "good")
+    return child
+
+
+def _process_family_turn(player: Any, spouse: dict, ctx: dict, turn: int) -> None:
+    state = ensure_state(player, ctx); pregnancy = _dict(state.get("pregnancy"))
+    if pregnancy and _i(pregnancy.get("due_turn", turn + 1), turn + 1) <= turn:
+        _birth_child(player, spouse, ctx)
+    elif not pregnancy and turn - _i(spouse.get("marriage_turn", turn), turn) >= 3 and turn % 5 == 0:
+        _schedule_pregnancy(player, spouse, ctx, forced=False)
 
 def _world_enqueue(player: Any, ctx: dict, **kwargs: Any) -> bool:
     council = ctx.get("WORLD_COUNCIL")
@@ -484,8 +675,8 @@ def ensure_state(player: Any, ctx: dict | None = None) -> dict:
     state = getattr(player, "dynasty_system", None)
     if not isinstance(state, dict): state = {}; player.dynasty_system = state
     state.setdefault("schema", SCHEMA_VERSION); state.setdefault("version", MODULE_VERSION)
-    state.setdefault("spouse", None); state.setdefault("heirs", []); state.setdefault("history", [])
-    state.setdefault("proposed_candidates", []); state.setdefault("rejected_houses", {})
+    state.setdefault("spouse", None); state.setdefault("heirs", []); state.setdefault("children", []); state.setdefault("history", [])
+    state.setdefault("proposed_candidates", []); state.setdefault("rejected_houses", {}); state.setdefault("marriage_contract", {}); state.setdefault("pregnancy", None); state.setdefault("claims", [])
     state.setdefault("last_tick_turn", 0); state.setdefault("next_proposal_turn", 4)
     state.setdefault("dynastic_prestige", 0)
     if state.get("spouse") is not None and not isinstance(state.get("spouse"), dict): state["spouse"] = None
@@ -501,6 +692,7 @@ def ensure_state(player: Any, ctx: dict | None = None) -> dict:
         spouse.setdefault("next_action_turn", _i(getattr(player, "turn", 1), 1) + 2)
         spouse.setdefault("agenda", "укрепить династию"); spouse.setdefault("memories", [])
         spouse.setdefault("last_action", None); spouse.setdefault("children", 0); spouse.setdefault("question", "")
+        spouse.setdefault("historical", False); spouse.setdefault("dynastic_role", "relative"); spouse.setdefault("source_person_id", None); spouse.setdefault("red_lines", [])
         for metric in ("intellect", "diplomacy", "intrigue", "stewardship", "ambition", "compassion", "homeland_loyalty", "opinion", "trust", "influence", "stress"):
             spouse[metric] = _clamp(spouse.get(metric, 60), 0, 100, 60)
         spouse["age"] = _i(spouse.get("age", 24), 24, 16, 90); spouse["children"] = _i(spouse.get("children", 0), 0, 0, 20)
@@ -508,6 +700,10 @@ def ensure_state(player: Any, ctx: dict | None = None) -> dict:
         spouse["memories"] = [x for x in _list(spouse.get("memories")) if isinstance(x, dict)][-30:]
         _ensure_growth_fields(spouse, _i(getattr(player, "turn", 1), 1))
     state["heirs"] = [x for x in _list(state.get("heirs")) if isinstance(x, dict)][-20:]
+    state["children"] = [x for x in _list(state.get("children")) if isinstance(x, dict)][-20:]
+    state["claims"] = [x for x in _list(state.get("claims")) if isinstance(x, dict)][-60:]
+    state["marriage_contract"] = _dict(state.get("marriage_contract"))
+    if state.get("pregnancy") is not None and not isinstance(state.get("pregnancy"), dict): state["pregnancy"] = None
     state["history"] = [x for x in _list(state.get("history")) if isinstance(x, dict)][-MAX_HISTORY:]
     state["proposed_candidates"] = [str(x) for x in _list(state.get("proposed_candidates"))][-30:]
     state["rejected_houses"] = {str(k): _i(v, 0, 0) for k, v in _dict(state.get("rejected_houses")).items()}
@@ -533,18 +729,38 @@ def _record(player: Any, ctx: dict, title: str, text: str, power: str | None = N
 
 
 def _candidate_id(candidate: dict, power: str) -> str:
-    return f"{power}:{candidate.get('name', '')}"
+    source = candidate.get("source_person_id") or candidate.get("name", "")
+    return f"{power}:{source}"
 
 
 def _available_candidate(player: Any, power: str, ctx: dict) -> dict | None:
-    state = ensure_state(player, ctx); candidates = CANDIDATES.get(power, [])
+    state = ensure_state(player, ctx)
+    candidates = _ruler_candidates(player, power, ctx)
+    # Legacy named roster remains a sandbox fallback only when the ruler layer
+    # has no marriageable woman.  New games normally use Principes et Domus.
+    if not candidates:
+        candidates = [dict(c) for c in CANDIDATES.get(power, [])]
+        for c in candidates:
+            c.setdefault("power", power); c.setdefault("historical", False); c.setdefault("dynastic_role", "legacy_relative"); c.setdefault("source_person_id", None)
     available = [c for c in candidates if _candidate_id(c, power) not in state["proposed_candidates"]]
     if not available: available = candidates
     if not available: return None
-    # ИИ двора выбирает кандидатку под нужды Рима, а не чисто случайно.
     gold_low = _i(getattr(player, "gold", 0), 0) < 150
     senate_low = _i(getattr(player, "senate_rep", 50), 50) < 45
-    return max(available, key=lambda c: c.get("stewardship", 0) * (1.3 if gold_low else 0.8) + c.get("diplomacy", 0) * (1.2 if senate_low else 0.9) + c.get("intellect", 0))
+    return max(available, key=lambda c: c.get("stewardship", 0) * (1.3 if gold_low else 0.8) + c.get("diplomacy", 0) * (1.2 if senate_low else 0.9) + c.get("intellect", 0) + (18 if c.get("historical") else 0))
+
+
+def marriage_candidates(player: Any, power_key: str, ctx: dict | None = None) -> list[dict]:
+    """Return persistent candidates from the current foreign ruling house."""
+    return _ruler_candidates(player, str(power_key), _ctx(ctx))
+
+
+def get_marriage_contract(player: Any, ctx: dict | None = None) -> dict:
+    return copy.deepcopy(_dict(ensure_state(player, _ctx(ctx)).get("marriage_contract")))
+
+
+def get_children(player: Any, ctx: dict | None = None) -> list[dict]:
+    return copy.deepcopy([x for x in _list(ensure_state(player, _ctx(ctx)).get("children")) if isinstance(x, dict)])
 
 
 def request_marriage(player: Any, power_key: str, ctx: dict | None = None, forced: bool = True) -> bool:
@@ -559,17 +775,24 @@ def request_marriage(player: Any, power_key: str, ctx: dict | None = None, force
         except Exception: pass
     candidate = _available_candidate(player, power_key, ctx)
     if not candidate: return False
+    terms = _marriage_terms(player, power_key, candidate, ctx)
+    disposition = _i(row.get("disposition", 50), 50); trust = _i(row.get("trust", 40), 40)
+    # Player-initiated talks may start below the ideal threshold, but a openly
+    # hostile house will not send a bride simply because the menu action was forced.
+    if disposition < terms["minimum_disposition"] - (12 if forced else 0) or trust < terms["minimum_trust"] - (10 if forced else 0): return False
     if not forced:
         chance = 0.05 + _i(row.get("disposition", 50), 50) / 500 + _i(row.get("trust", 40), 40) / 700
         if row.get("alliance"): chance += 0.10
+        if candidate.get("dynastic_role") in {"sovereign", "heir"}: chance -= 0.04
         if random.random() >= chance: return False
+    candidate["red_lines"] = list(terms.get("red_lines", []))
     state["proposed_candidates"].append(_candidate_id(candidate, power_key))
     nation = _nation(ctx, power_key)
     queued = _world_enqueue(
         player, ctx,
         event_type="marriage.offer", title=f"Династическое посольство: {nation.get('name', power_key)}",
         summary=f"Дом {candidate.get('house')} предлагает брак с {candidate.get('name')}.",
-        payload={"candidate": copy.deepcopy(candidate)}, power=power_key, severity=5, expires_in=6,
+        payload={"candidate": copy.deepcopy(candidate), "terms": copy.deepcopy(terms)}, power=power_key, severity=5, expires_in=6,
         dedupe=f"marriage.offer:{power_key}",
     )
     if queued: state["next_proposal_turn"] = _i(getattr(player, "turn", 1), 1) + random.randint(7, 12)
@@ -637,14 +860,14 @@ def process_turn(player: Any, ctx: dict | None = None) -> dict:
             for key, row in diplomacy.items():
                 if not isinstance(row, dict) or row.get("at_war") or row.get("married"): continue
                 score = _i(row.get("disposition", 50), 50) + _i(row.get("trust", 40), 40) + (15 if row.get("alliance") else 0) - _i(row.get("tension", 30), 30)
-                if score >= 45 and key in CANDIDATES: candidates.append((score, key))
+                if score >= 45 and _available_candidate(player, key, ctx): candidates.append((score, key))
             if candidates:
                 _, key = max(candidates)
                 if not request_marriage(player, key, ctx, forced=False): state["next_proposal_turn"] = turn + 2
             else: state["next_proposal_turn"] = turn + 3
         return state
     _ensure_growth_fields(spouse, turn)
-    spouse["age"] = _i(spouse.get("age", 24), 24) + (1 if turn % 5 == 0 else 0)
+    spouse["age"] = _i(spouse.get("age", 24), 24) + (1 if turn % 8 == 0 else 0)
     # Даже без отдельного события годы при дворе дают медленный опыт, но не бесплатные уровни.
     spouse["political_experience"] = _i(spouse.get("political_experience", 0), 0) + 1
     if turn % 4 == 0:
@@ -659,6 +882,7 @@ def process_turn(player: Any, ctx: dict | None = None) -> dict:
 
     _refresh_hidden_state(player, spouse, ctx)
     _apply_hidden_bonuses(player, spouse, ctx, turn)
+    _process_family_turn(player, spouse, ctx, turn)
 
     council = ctx.get("WORLD_COUNCIL")
     if turn >= _i(spouse.get("next_development_turn", turn + 1), turn + 1):
@@ -681,13 +905,15 @@ def process_turn(player: Any, ctx: dict | None = None) -> dict:
     return state
 
 
-def _accept_marriage(player: Any, candidate: dict, key: str, ctx: dict, answer_tone: str) -> dict:
-    state = ensure_state(player, ctx); spouse = copy.deepcopy(candidate)
+def _accept_marriage(player: Any, candidate: dict, key: str, ctx: dict, answer_tone: str, contract: dict | None = None) -> dict:
+    state = ensure_state(player, ctx); spouse = copy.deepcopy(candidate); contract = _dict(contract) or _marriage_terms(player, key, candidate, ctx)
     spouse.update({
         "id": uuid.uuid4().hex[:10], "power": key, "opinion": 68 if answer_tone == "respect" else 61,
         "trust": 66 if answer_tone == "respect" else 57, "influence": 18, "stress": 8,
         "marriage_turn": _i(getattr(player, "turn", 1), 1), "next_action_turn": _i(getattr(player, "turn", 1), 1) + 2,
-        "agenda": "укрепить новый дом, не предав родину", "memories": [], "last_action": None, "children": 0,
+        "agenda": str(candidate.get("agenda") or "укрепить новый дом, не предав родину"), "memories": [], "last_action": None, "children": 0,
+        "historical": bool(candidate.get("historical", False)), "dynastic_role": str(candidate.get("dynastic_role", "relative")),
+        "source_person_id": candidate.get("source_person_id"), "red_lines": list(contract.get("red_lines", [])),
         "education": max(15, _i(candidate.get("intellect", 70), 70) // 3),
         "wisdom": max(40, (_i(candidate.get("intellect", 70), 70) + _i(candidate.get("stewardship", 65), 65)) // 3),
         "political_experience": 0, "advice_followed": 0, "advice_compromised": 0, "advice_rejected": 0,
@@ -697,16 +923,25 @@ def _accept_marriage(player: Any, candidate: dict, key: str, ctx: dict, answer_t
         "learning_progress": {}, "secret_effect_totals": {}, "secret_history": [], "development_history": [],
     })
     _ensure_growth_fields(spouse, _i(getattr(player, "turn", 1), 1))
-    state["spouse"] = spouse; state["dynastic_prestige"] += 20
+    state["spouse"] = spouse; state["dynastic_prestige"] += 20; state["marriage_contract"] = copy.deepcopy(contract)
+    dowry = _i(contract.get("dowry_gold", 0), 0, 0)
+    if dowry:
+        ai = _ai_module(ctx)
+        if ai is not None and hasattr(ai, "get_power_state"):
+            try:
+                power = _dict(ai.get_power_state(player, key, ctx)); paid = min(dowry, _i(power.get("treasury", 0), 0, 0)); power["treasury"] = max(0, _i(power.get("treasury", 0), 0) - paid); player.gold = _i(getattr(player, "gold", 0), 0) + paid; contract["dowry_paid"] = paid
+            except Exception: contract["dowry_paid"] = 0
+    state["marriage_contract"] = copy.deepcopy(contract)
+    _register_marriage_with_rulers(player, spouse, contract, ctx)
     row = _dict(getattr(player, "diplomacy", {}).get(key)); row["married"] = True; row["marriage_turn"] = _i(getattr(player, "turn", 1), 1)
     row["disposition"] = _clamp(row.get("disposition", 50) + 18, 0, 100, 50); row["trust"] = _clamp(row.get("trust", 40) + 14, 0, 100, 40)
-    row["non_aggression"] = True; row["non_aggression_turn"] = _i(getattr(player, "turn", 1), 1)
+    row["non_aggression"] = True; row["non_aggression_turn"] = _i(getattr(player, "turn", 1), 1); row["non_aggression_until"] = _i(getattr(player, "turn", 1), 1) + _i(contract.get("non_aggression_turns", 12), 12, 1)
     _spouse_memory(spouse, _i(getattr(player, "turn", 1), 1), "first_conversation", answer_tone, "начало брака")
     return spouse
 
 
 def _marriage_event(player: Any, event: dict, ctx: dict, ui: Any) -> bool:
-    key = str(event.get("power")); candidate = _dict(event.get("payload", {}).get("candidate")); nation = _nation(ctx, key)
+    key = str(event.get("power")); candidate = _dict(event.get("payload", {}).get("candidate")); terms = _dict(event.get("payload", {}).get("terms")) or _marriage_terms(player, key, candidate, ctx); nation = _nation(ctx, key)
     row = _dict(_dict(getattr(player, "diplomacy", {})).get(key))
     if ensure_state(player, ctx).get("spouse"): return True
     ui.screen(); ui.header("ДИНАСТИЧЕСКОЕ ПОСОЛЬСТВО", "👑", "I. Публичная аудиенция")
@@ -716,13 +951,15 @@ def _marriage_event(player: Any, event: dict, ctx: dict, ui: Any) -> bool:
 
     ui.screen(); ui.header(candidate.get("name", "КАНДИДАТКА"), "🌿", "II. Характер и способности")
     ui.table("Личное досье", ["Параметр", "Значение"], [
-        ("Дом", candidate.get("house")), ("Черты", ", ".join(candidate.get("traits", []))),
+        ("Дом", candidate.get("house")), ("Статус в династии", candidate.get("dynastic_role", "relative")), ("Историческая персона", "да" if candidate.get("historical") else "нет"), ("Черты", ", ".join(candidate.get("traits", []))),
         ("Интеллект", candidate.get("intellect")), ("Дипломатия", candidate.get("diplomacy")),
         ("Интрига", candidate.get("intrigue")), ("Управление", candidate.get("stewardship")),
         ("Амбиция", candidate.get("ambition")), ("Сострадание", candidate.get("compassion")),
         ("Верность родине", candidate.get("homeland_loyalty")),
     ], "PURPLE")
     ui.wrap(f"Уникальное следствие брака: {nation.get('marriage_bonus', 'династический союз')}", "GREEN")
+    ui.info(f"Dos: {terms.get('dowry_gold', 0)} золота; ненападение: {terms.get('non_aggression_turns', 12)} ходов; сила наследственной претензии детей: {terms.get('claim_strength', 30)}.", "GOLD")
+    if terms.get("red_lines"): ui.wrap("Красные линии дома: " + "; ".join(str(x) for x in terms.get("red_lines", [])) + ".", "RED")
     ui.pause("Выслушать Сенат и жрецов...")
 
     ui.screen(); ui.header("ПОЛИТИЧЕСКАЯ ЦЕНА БРАКА", "🏛", "III. Заключение Совета")
@@ -757,7 +994,7 @@ def _marriage_event(player: Any, event: dict, ctx: dict, ui: Any) -> bool:
         row["disposition"] = _clamp(row.get("disposition", 50) - 12, 0, 100, 50); row["trust"] = _clamp(row.get("trust", 40) - 10, 0, 100, 40)
         _record(player, ctx, "Брак сорван перед клятвами", f"Переговоры с домом {candidate.get('house')} завершились унижением.", key, "bad")
         ui.info("Церемония отменена. Последствия будут тяжелее обычного отказа.", "RED"); ui.pause(); return True
-    spouse = _accept_marriage(player, candidate, key, ctx, tone)
+    spouse = _accept_marriage(player, candidate, key, ctx, tone, terms)
     spouse["opinion"] = _clamp(spouse["opinion"] + _i(candidate.get("opinion_seed", 0), 0), 0, 100, 65)
     ui.screen(); ui.header("ДИНАСТИЧЕСКИЙ СОЮЗ ЗАКЛЮЧЁН", "💍", "VI. Новая участница власти")
     ui.wrap(f"{spouse.get('name')} становится супругой правителя. Её мнение {spouse.get('opinion')}, доверие {spouse.get('trust')}, влияние {spouse.get('influence')}. Она будет самостоятельно оценивать политику и приглашать правителя на обсуждения.", "GREEN")
@@ -838,12 +1075,9 @@ def _apply_spouse_choice(player: Any, spouse: dict, action: str, choice: str, ct
         else: effect = "военные дела остались закрыты для двора"
     elif action == "heir_question":
         if strong:
-            chance = 0.45 + spouse["opinion"] / 500 + spouse["trust"] / 600
-            if random.random() < chance:
-                name = random.choice(["Marcus", "Lucius", "Gaius", "Julia", "Cornelia", "Aurelia"])
-                heir = {"id": uuid.uuid4().hex[:10], "name": name, "born_turn": _i(getattr(player, "turn", 1), 1), "mother": spouse["name"], "house": spouse["house"], "legitimacy": _clamp(60 + spouse["influence"] // 2, 0, 100, 70)}
-                ensure_state(player, ctx)["heirs"].append(heir); spouse["children"] += 1; effect = f"родился наследник: {name}"
-            else: effect = "двор объявил наследование приоритетом, но рождения пока нет"
+            if _schedule_pregnancy(player, spouse, ctx, forced=True): effect = "вопрос наследования стал государственным приоритетом; дом ожидает ребёнка"
+            elif ensure_state(player, ctx).get("pregnancy"): effect = "дом уже ожидает ребёнка"
+            else: effect = "наследование объявлено приоритетом, но новых известий пока нет"
         elif compromise: effect = "вопрос оставлен частным делом супругов"
         else: effect = "вопрос наследования отложен"
     elif action == "homeland_favor":
@@ -1008,6 +1242,17 @@ def expire_council_event(player: Any, event: dict, ctx: dict) -> None:
             _refresh_hidden_state(player, spouse, ctx)
 
 
+def _coniugis_module(ctx: dict) -> Any:
+    module = ctx.get("AUXILIA_CONIUGIS")
+    if module is not None:
+        return module
+    try:
+        import roma_auxilia_coniugis as module  # type: ignore
+        return module
+    except Exception:
+        return None
+
+
 def open_menu(player: Any, ctx: dict | None = None) -> None:
     ctx = _ctx(ctx); ui = UI(ctx); state = ensure_state(player, ctx)
     while True:
@@ -1024,7 +1269,8 @@ def open_menu(player: Any, ctx: dict | None = None) -> None:
                 ("Стадия отношений", RELATIONSHIP_STAGES.get(spouse.get('relationship_stage', 0), 'политический брак')),
                 ("Безоговорочно принятые советы", f"{spouse['advice_followed']} (серия {spouse['obedience_streak']})"),
                 ("Незримое влияние", HIDDEN_TIER_LABELS.get(spouse.get('hidden_tier', 'none'), 'неразличимое влияние')),
-                ("Повестка", spouse['agenda']), ("Дети", spouse['children']),
+                ("Повестка", spouse['agenda']), ("Династический статус", spouse.get('dynastic_role', 'relative')), ("Дети", spouse['children']),
+                ("Ожидание ребёнка", "да" if state.get('pregnancy') else "нет"),
             ], "PURPLE")
         else: ui.info("Правящий дом не связан династическим браком.", "GRAY")
         if state["heirs"]:
@@ -1032,11 +1278,12 @@ def open_menu(player: Any, ctx: dict | None = None) -> None:
         ui.section("Действия", "GOLD")
         print("  1. Направить брачное посольство" if not spouse else "  1. Просмотреть память и последние решения супруги")
         print("  2. Архив династии")
+        if spouse: print("  3. Auxilia Coniugis — династический корпус супруги")
         print("  Q. Назад")
-        ch = ui.choice("\n  Выбор: ", ["1", "2", "Q"])
+        ch = ui.choice("\n  Выбор: ", ["1", "2", "3", "Q"] if spouse else ["1", "2", "Q"])
         if ch == "Q": return
         if ch == "1" and not spouse:
-            keys = [k for k in CANDIDATES if not _dict(_dict(getattr(player, "diplomacy", {})).get(k)).get("at_war")]
+            keys = [k for k, row in _dict(getattr(player, "diplomacy", {})).items() if isinstance(row, dict) and not row.get("at_war") and _available_candidate(player, k, ctx)]
             ui.screen(); ui.header("БРАЧНОЕ ПОСОЛЬСТВО", "💍")
             for i, key in enumerate(keys, 1): print(f"  {i}. {_nation(ctx, key).get('name', key)}")
             s = ui.choice("\n  Держава (или Q): ", [str(i) for i in range(1, len(keys) + 1)] + ["Q"])
@@ -1056,3 +1303,9 @@ def open_menu(player: Any, ctx: dict | None = None) -> None:
             if state["history"]: ui.table("События", ["Ход", "Событие", "Содержание"], [(h.get("turn"), h.get("title"), h.get("text")) for h in reversed(state["history"][-45:])], "CYAN")
             else: ui.info("Архив пуст.", "GRAY")
             ui.pause()
+        elif ch == "3" and spouse:
+            module = _coniugis_module(ctx)
+            if module is not None and hasattr(module, "open_menu"):
+                module.open_menu(player, ctx)
+            else:
+                ui.info("Модуль Auxilia Coniugis недоступен.", "RED"); ui.pause()

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ROMA AETERNA — безопасное неблокирующее воспроизведение готовой озвучки.
+"""ROMA AETERNA — надёжное неблокирующее воспроизведение готовой озвучки.
 
-Поддерживаемые структуры файлов:
-    audio/tech/<id>.wav
-    audio/great_people/<id>.wav
-    audio/world_wonders/<id>.wav
+Поддерживаются:
+    data/quotes/audio_full/<id>.mp3|wav
+    audio/tech/<id>.mp3|wav
+    audio/great_people/<id>.mp3|wav
+    audio/world_wonders/<id>.mp3|wav
+    data/quotes/audio/<category>/<id>.mp3|wav
 
-Также поддерживается прежнее расположение генератора:
-    data/quotes/audio/<category>/<id>.wav
-
-Модуль не является обязательным для запуска игры: если аудиофайл или плеер
-отсутствуют, play_voiceover() просто вернёт False и игра продолжит работу.
+Главное отличие этой версии: запуск плеера проверяется. Игра больше не считает
+озвучку успешной, если termux-media-player/mpv/ffplay мгновенно завершились с
+ошибкой. При отказе одного backend автоматически пробуется следующий.
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Final
 
@@ -38,108 +39,215 @@ _AUDIO_DIRS: Final[dict[str, str]] = {
 }
 
 _BASE_DIR = Path(__file__).resolve().parent
-_AUDIO_ROOTS: Final[tuple[Path, ...]] = (
-    _BASE_DIR / "data" / "quotes" / "audio_full",
-    _BASE_DIR / "audio",
-    _BASE_DIR / "data" / "quotes" / "audio",
-)
 _LOCK = threading.RLock()
 _PROCESS: subprocess.Popen | None = None
-_BACKEND: str | None = None
-_WARNED_NO_PLAYER = False
+_ACTIVE_BACKEND: str | None = None
+_TEMP_ALIAS: Path | None = None
+
+_LAST_ERROR = ""
+_LAST_BACKEND = ""
+_LAST_PATH = ""
+_LAST_COMMAND: list[str] = []
+
+
+def _set_last(*, error: str = "", backend: str = "", path: Path | None = None,
+              command: list[str] | None = None) -> None:
+    global _LAST_ERROR, _LAST_BACKEND, _LAST_PATH, _LAST_COMMAND
+    _LAST_ERROR = str(error or "")
+    _LAST_BACKEND = str(backend or "")
+    _LAST_PATH = str(path) if path is not None else ""
+    _LAST_COMMAND = list(command or [])
+
+
+def last_error() -> str:
+    return _LAST_ERROR
 
 
 def _safe_id(value: object) -> str:
-    """Оставляет только безопасное имя файла без возможности выйти из audio/."""
     raw = str(value or "").strip()
     if not raw:
         return ""
-    # Идентификаторы игры состоят из букв, цифр, подчёркиваний и дефисов.
-    cleaned = "".join(ch for ch in raw if ch.isalnum() or ch in {"_", "-"})
-    return cleaned
+    return "".join(ch for ch in raw if ch.isalnum() or ch in {"_", "-"})
+
+
+def _root_candidates() -> list[tuple[Path, bool]]:
+    """(каталог, flat): flat=True => <id>.mp3/wav лежит прямо в каталоге."""
+    rows: list[tuple[Path, bool]] = []
+
+    env = os.environ.get("ROMA_AUDIO_ROOT", "").strip()
+    if env:
+        p = Path(env).expanduser()
+        rows += [(p, True), (p / "audio_full", True), (p / "audio", False)]
+
+    bases = [_BASE_DIR]
+    try:
+        cwd = Path.cwd().resolve()
+        if cwd != _BASE_DIR:
+            bases.append(cwd)
+    except OSError:
+        pass
+    if _BASE_DIR.parent != _BASE_DIR:
+        bases.append(_BASE_DIR.parent)
+
+    for base in bases:
+        rows += [
+            (base / "data" / "quotes" / "audio_full", True),
+            (base / "audio", False),
+            (base / "data" / "quotes" / "audio", False),
+        ]
+
+    # Если патч распаковали в подпапку рядом со старой игрой — подхватим аудио
+    # из соседнего каталога без рекурсивного обхода всей библиотеки.
+    parent = _BASE_DIR.parent
+    try:
+        for child in parent.iterdir():
+            if child.is_dir() and child != _BASE_DIR:
+                rows += [
+                    (child / "data" / "quotes" / "audio_full", True),
+                    (child / "audio", False),
+                ]
+    except OSError:
+        pass
+
+    out: list[tuple[Path, bool]] = []
+    seen: set[tuple[str, bool]] = set()
+    for path, flat in rows:
+        try:
+            key = str(path.resolve())
+        except OSError:
+            key = str(path)
+        marker = (key, flat)
+        if marker not in seen:
+            seen.add(marker)
+            out.append((path, flat))
+    return out
 
 
 def _voiceover_candidates(category: str, entry_id: object) -> list[Path]:
     safe_id = _safe_id(entry_id)
     if not safe_id:
         return []
+    folder = _AUDIO_DIRS.get(str(category or "").strip().lower())
 
     candidates: list[Path] = []
-    for root in _AUDIO_ROOTS:
-        resolved_root = root.resolve()
-
-        # audio_full: все файлы лежат прямо в корне
-        if resolved_root.name == "audio_full":
-            for ext in ("mp3","wav"):
-                candidates.append((resolved_root / f"{safe_id}.{ext}").resolve())
-            continue
-
-        folder = _AUDIO_DIRS.get(str(category or "").strip().lower())
-        if not folder:
-            continue
-        for ext in ("mp3","wav"):
-            candidates.append((resolved_root / folder / f"{safe_id}.{ext}").resolve())
+    for root, flat in _root_candidates():
+        if flat:
+            base = root
+        else:
+            if not folder:
+                continue
+            base = root / folder
+        candidates += [base / f"{safe_id}.mp3", base / f"{safe_id}.wav"]
     return candidates
 
 
 def voiceover_path(category: str, entry_id: object) -> Path | None:
-    """Возвращает существующий WAV или MP3."""
     candidates = _voiceover_candidates(category, entry_id)
     for path in candidates:
-        if path.is_file() and path.stat().st_size > 44:
-            return path
-    # Для диагностики возвращаем предпочтительный путь.
-    if candidates:
-        for p in candidates:
-            if p.suffix.lower() == ".mp3":
-                return p
-        return candidates[0]
-    return None
+        try:
+            if path.is_file() and path.stat().st_size > 44:
+                return path.resolve()
+        except OSError:
+            continue
+    return candidates[0] if candidates else None
 
 
-def _detect_backend() -> str | None:
-    """Выбирает первый доступный плеер без обязательных Python-зависимостей."""
-    global _BACKEND
-    if _BACKEND is not None:
-        return _BACKEND or None
+def _actual_audio_suffix(path: Path) -> str:
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(16)
+    except OSError:
+        return path.suffix.lower()
 
+    if head.startswith(b"RIFF") and head[8:12] == b"WAVE":
+        return ".wav"
+    if head.startswith(b"ID3"):
+        return ".mp3"
+    if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
+        return ".mp3"
+    return path.suffix.lower()
+
+
+def _termux_safe_path(path: Path) -> Path:
+    """Делает один реальный alias с правильным расширением для Android MediaPlayer."""
+    global _TEMP_ALIAS
+    actual = _actual_audio_suffix(path)
+    if not actual or actual == path.suffix.lower():
+        return path
+
+    cache = _BASE_DIR / ".roma_audio_cache"
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+
+        if _TEMP_ALIAS and _TEMP_ALIAS.exists():
+            try:
+                _TEMP_ALIAS.unlink()
+            except OSError:
+                pass
+
+        alias = cache / f"voice_current{actual}"
+        try:
+            alias.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        try:
+            os.link(path, alias)
+        except OSError:
+            shutil.copyfile(path, alias)
+
+        _TEMP_ALIAS = alias
+        return alias
+    except OSError:
+        return path
+
+
+def _available_backends() -> list[str]:
+    rows: list[str] = []
     if os.name == "nt":
         try:
             import winsound  # noqa: F401
+            rows.append("winsound")
         except ImportError:
             pass
-        else:
-            _BACKEND = "winsound"
-            return _BACKEND
 
-    candidates = (
-        "termux-media-player",  # Android + Termux:API
-        "mpv",                  # лучший универсальный вариант для Termux/Linux
-        "ffplay",               # входит в ffmpeg
-        "paplay",               # PulseAudio
-        "aplay",                # ALSA
-        "play",                 # SoX
-        "afplay",               # macOS
-    )
-    for command in candidates:
-        if shutil.which(command):
-            _BACKEND = command
-            return _BACKEND
-
-    _BACKEND = ""
-    return None
+    # mpv/ffplay лучше переживают старые WAV, ошибочно названные *.mp3.
+    for name in ("mpv", "ffplay", "termux-media-player", "paplay", "aplay", "play", "afplay"):
+        if shutil.which(name):
+            rows.append(name)
+    return rows
 
 
 def available_backend() -> str | None:
-    """Возвращает имя найденного аудиоплеера или None."""
-    return _detect_backend()
+    rows = _available_backends()
+    return rows[0] if rows else None
+
+
+def _command_for(backend: str, path: Path, volume: int) -> list[str] | None:
+    volume = max(0, min(100, int(volume)))
+    if backend == "termux-media-player":
+        return ["termux-media-player", "play", str(path)]
+    if backend == "mpv":
+        return ["mpv", "--no-video", "--really-quiet", "--no-terminal",
+                f"--volume={volume}", str(path)]
+    if backend == "ffplay":
+        return ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error",
+                "-volume", str(volume), str(path)]
+    if backend == "paplay":
+        return ["paplay", f"--volume={int(round(volume / 100 * 65536))}", str(path)]
+    if backend == "aplay":
+        return ["aplay", "-q", str(path)]
+    if backend == "play":
+        return ["play", "-q", str(path), "vol", f"{volume / 100:.2f}"]
+    if backend == "afplay":
+        return ["afplay", "-v", f"{volume / 100:.2f}", str(path)]
+    return None
 
 
 def stop_voiceover() -> None:
-    """Останавливает текущую реплику, не затрагивая игровую логику."""
-    global _PROCESS
+    global _PROCESS, _ACTIVE_BACKEND
     with _LOCK:
-        backend = _detect_backend()
+        backend = _ACTIVE_BACKEND
 
         if backend == "winsound":
             try:
@@ -148,13 +256,14 @@ def stop_voiceover() -> None:
             except Exception:
                 pass
 
-        if backend == "termux-media-player":
+        if backend == "termux-media-player" and shutil.which("termux-media-player"):
             try:
                 subprocess.run(
                     ["termux-media-player", "stop"],
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=2,
+                    timeout=3,
                     check=False,
                 )
             except Exception:
@@ -162,6 +271,7 @@ def stop_voiceover() -> None:
 
         proc = _PROCESS
         _PROCESS = None
+        _ACTIVE_BACKEND = None
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -173,31 +283,71 @@ def stop_voiceover() -> None:
                     pass
 
 
-def _command_for(backend: str, path: Path, volume: int) -> list[str] | None:
-    volume = max(0, min(100, int(volume)))
+def _start_backend(backend: str, path: Path, volume: int) -> tuple[bool, str]:
+    global _PROCESS, _ACTIVE_BACKEND
+
+    if backend == "winsound":
+        try:
+            import winsound
+            if _actual_audio_suffix(path) != ".wav":
+                return False, "winsound: файл не WAV"
+            winsound.PlaySound(
+                str(path),
+                winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+            )
+            _ACTIVE_BACKEND = backend
+            _set_last(backend=backend, path=path)
+            return True, ""
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+
+    playback_path = _termux_safe_path(path) if backend == "termux-media-player" else path
+    command = _command_for(backend, playback_path, volume)
+    if not command:
+        return False, "команда запуска не создана"
+
     if backend == "termux-media-player":
-        return ["termux-media-player", "play", str(path)]
-    if backend == "mpv":
-        return [
-            "mpv", "--no-video", "--really-quiet", "--no-terminal",
-            f"--volume={volume}", str(path),
-        ]
-    if backend == "ffplay":
-        return [
-            "ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
-            "-volume", str(volume), str(path),
-        ]
-    if backend == "paplay":
-        # PulseAudio использует диапазон 0..65536.
-        pa_volume = int(round(volume / 100 * 65536))
-        return ["paplay", f"--volume={pa_volume}", str(path)]
-    if backend == "aplay":
-        return ["aplay", "-q", str(path)]
-    if backend == "play":
-        return ["play", "-q", str(path), "vol", f"{volume / 100:.2f}"]
-    if backend == "afplay":
-        return ["afplay", "-v", f"{volume / 100:.2f}", str(path)]
-    return None
+        try:
+            result = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=6,
+                check=False,
+            )
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+
+        if result.returncode == 0:
+            _ACTIVE_BACKEND = backend
+            _set_last(backend=backend, path=playback_path, command=command)
+            return True, ""
+
+        msg = (result.stderr or result.stdout or f"код {result.returncode}").strip()
+        return False, msg
+
+    try:
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=(os.name != "nt"),
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+    time.sleep(0.18)
+    rc = proc.poll()
+    if rc is not None and rc != 0:
+        return False, f"процесс завершился сразу, код {rc}"
+
+    _PROCESS = proc
+    _ACTIVE_BACKEND = backend
+    _set_last(backend=backend, path=playback_path, command=command)
+    return True, ""
 
 
 def play_voiceover(
@@ -208,77 +358,106 @@ def play_voiceover(
     volume: int = 85,
     interrupt: bool = True,
 ) -> bool:
-    """Неблокирующе запускает готовый WAV и возвращает успех запуска.
-
-    Любая проблема — отсутствие файла, плеера или системная ошибка — считается
-    мягкой: функция возвращает False, а игра продолжает работу.
-    """
-    global _PROCESS, _WARNED_NO_PLAYER
+    """True возвращается только после проверенного успешного запуска backend."""
+    global _PROCESS
 
     if not enabled:
-        return False
-    path = voiceover_path(category, entry_id)
-    if path is None or not path.is_file() or path.stat().st_size <= 44:
+        _set_last(error="озвучка отключена настройкой")
         return False
 
-    backend = _detect_backend()
-    if not backend:
-        _WARNED_NO_PLAYER = True
+    path = voiceover_path(category, entry_id)
+    if path is None:
+        _set_last(error=f"неизвестная категория: {category!r}")
+        return False
+
+    try:
+        if not path.is_file() or path.stat().st_size <= 44:
+            _set_last(error=f"аудиофайл не найден: {path}", path=path)
+            return False
+    except OSError as exc:
+        _set_last(error=f"ошибка чтения аудиофайла: {exc}", path=path)
+        return False
+
+    backends = _available_backends()
+    if not backends:
+        _set_last(error="не найден аудиоплеер: mpv, ffplay или Termux:API", path=path)
         return False
 
     with _LOCK:
         if interrupt:
             stop_voiceover()
 
-        try:
-            if backend == "winsound":
-                import winsound
-                winsound.PlaySound(
-                    str(path),
-                    winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
-                )
+        errors: list[str] = []
+        for backend in backends:
+            ok, error = _start_backend(backend, path, volume)
+            if ok:
                 return True
+            errors.append(f"{backend}: {error}")
 
-            command = _command_for(backend, path, volume)
-            if not command:
-                return False
-
-            # start_new_session не даёт Ctrl+C в игре случайно убить дочерний
-            # плеер вместе с терминалом; stop_voiceover() завершает его явно.
-            _PROCESS = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=(os.name != "nt"),
-            )
-            return True
-        except (OSError, ValueError, subprocess.SubprocessError):
-            _PROCESS = None
-            return False
+        _PROCESS = None
+        _set_last(error="; ".join(errors), path=path)
+        return False
 
 
 def diagnostics() -> dict[str, object]:
-    """Краткая диагностика доступных каталогов и аудиоплеера."""
-    def count_unique(folder: str) -> int:
-        names: set[str] = set()
-        for root in _AUDIO_ROOTS:
-            directory = root / folder
-            if directory.is_dir():
-                names.update(path.name for path in directory.glob("*.wav"))
-                names.update(path.name for path in directory.glob("*.mp3"))
-        return len(names)
+    roots = _root_candidates()
+    existing_roots: list[str] = []
+    flat_files: set[str] = set()
+    cat_files = {"tech": set(), "great_people": set(), "world_wonders": set()}
 
-    existing_roots = [str(root) for root in _AUDIO_ROOTS if root.is_dir()]
+    for root, flat in roots:
+        try:
+            if not root.is_dir():
+                continue
+            existing_roots.append(str(root.resolve()))
+            if flat:
+                for pat in ("*.mp3", "*.wav"):
+                    flat_files.update(p.name for p in root.glob(pat))
+            else:
+                for folder in cat_files:
+                    d = root / folder
+                    if d.is_dir():
+                        for pat in ("*.mp3", "*.wav"):
+                            cat_files[folder].update(p.name for p in d.glob(pat))
+        except OSError:
+            continue
+
     return {
-        "audio_root": existing_roots[0] if existing_roots else str(_AUDIO_ROOTS[0]),
-        "audio_roots": [str(root) for root in _AUDIO_ROOTS],
+        "base_dir": str(_BASE_DIR),
+        "audio_roots": existing_roots,
         "audio_root_exists": bool(existing_roots),
-        "backend": _detect_backend(),
-        "tech_files": count_unique("tech"),
-        "great_people_files": count_unique("great_people"),
-        "world_wonders_files": count_unique("world_wonders"),
+        "backends": _available_backends(),
+        "backend": available_backend(),
+        "audio_full_files": len(flat_files),
+        "tech_files": len(cat_files["tech"]) + len(flat_files),
+        "great_people_files": len(cat_files["great_people"]) + len(flat_files),
+        "world_wonders_files": len(cat_files["world_wonders"]) + len(flat_files),
+        "last_backend": _LAST_BACKEND,
+        "last_path": _LAST_PATH,
+        "last_error": _LAST_ERROR,
+        "last_command": list(_LAST_COMMAND),
     }
+
+
+def _cli(argv: list[str]) -> int:
+    import json
+
+    category = argv[1] if len(argv) > 1 else "tech"
+    entry_id = argv[2] if len(argv) > 2 else "admiralty"
+
+    print(json.dumps(diagnostics(), ensure_ascii=False, indent=2))
+    path = voiceover_path(category, entry_id)
+    print(f"\nФайл: {path}")
+    if path and path.is_file():
+        print(f"Формат: {_actual_audio_suffix(path)} | размер: {path.stat().st_size}")
+    print(f"Запуск: {category}/{entry_id}")
+
+    ok = play_voiceover(category, entry_id)
+    print("Результат:", "OK" if ok else "FAIL")
+    if not ok:
+        print("Причина:", last_error())
+        return 1
+    return 0
 
 
 atexit.register(stop_voiceover)
@@ -286,7 +465,11 @@ atexit.register(stop_voiceover)
 __all__ = [
     "available_backend",
     "diagnostics",
+    "last_error",
     "play_voiceover",
     "stop_voiceover",
     "voiceover_path",
 ]
+
+if __name__ == "__main__":
+    raise SystemExit(_cli(sys.argv))

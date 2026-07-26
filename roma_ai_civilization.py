@@ -31,8 +31,17 @@ import textwrap
 import uuid
 from typing import Any
 
-MODULE_VERSION = "3.0.0-civitates-artificiales"
-SCHEMA_VERSION = 1
+try:
+    import roma_world_regions as WORLD_REGIONS
+except Exception:
+    WORLD_REGIONS = None
+try:
+    import roma_rulers as RULERS
+except Exception:
+    RULERS = None
+
+MODULE_VERSION = "4.1.0-regional-states-garrisons"
+SCHEMA_VERSION = 3
 MAX_HISTORY = 360
 MAX_ARMIES_PER_POWER = 8
 MAX_UNITS_PER_ARMY = 7
@@ -223,6 +232,46 @@ def _nation(ctx: dict, key: str) -> dict:
     return {"name": key, "capital": key, "units": [], "modifiers": {}, "war_doctrine": ""}
 
 
+def _profile_for(ctx: dict, key: str) -> dict:
+    if key in AI_PROFILES:
+        return copy.deepcopy(AI_PROFILES[key])
+    nation = _nation(ctx, key)
+    profile = copy.deepcopy(_dict(nation.get("ai_profile")))
+    if profile:
+        return profile
+    return {
+        "wealth": 55, "population": 60, "naval": 20, "science": 50, "faith": 60,
+        "tech": {"economic": 1.0, "military": 1.0, "civil": 1.0, "naval": 0.5},
+        "budget": {"army": 0.34, "navy": 0.04, "science": 0.14, "faith": 0.10, "infrastructure": 0.38},
+        "religion": "paganism", "army_prefix": f"Exercitus {nation.get('region', key)}", "fleet_name": f"Classis {nation.get('region', key)}",
+    }
+
+
+def _world_state(player: Any, ctx: dict) -> dict:
+    module = ctx.get("WORLD_REGIONS") or WORLD_REGIONS
+    if module is not None and hasattr(module, "ensure_state"):
+        try: return _dict(module.ensure_state(player, ctx))
+        except Exception: pass
+    return _dict(getattr(player, "world_regions", {}))
+
+
+def _ruler(player: Any, key: str, ctx: dict) -> dict:
+    module = ctx.get("RULERS") or RULERS
+    if module is not None and hasattr(module, "get_ruler"):
+        try: return _dict(module.get_ruler(player, key, ctx))
+        except Exception: pass
+    return {}
+
+
+def _owned_regions(player: Any, key: str, ctx: dict) -> list[str]:
+    module = ctx.get("WORLD_REGIONS") or WORLD_REGIONS
+    if module is not None and hasattr(module, "controlled_regions"):
+        try: return list(module.controlled_regions(player, key, ctx))
+        except Exception: pass
+    nation = _nation(ctx, key)
+    return [str(nation.get("region"))] if nation.get("region") else []
+
+
 def _roster(ctx: dict, key: str) -> list[dict]:
     module = _nation_module(ctx)
     if module is not None and hasattr(module, "get_roster"):
@@ -311,7 +360,7 @@ def _new_army(power: dict, profile: dict, turn: int) -> dict:
         "name": f"{profile.get('army_prefix', 'Exercitus')} {number}",
         "commander": commanders[(number - 1) % len(commanders)],
         "units": [],
-        "location": "capital",
+        "location": str(power.get("capital", "capital")),
         "objective": None,
         "stance": "reserve",
         "supply": 86,
@@ -337,12 +386,13 @@ def _default_commanders(key: str) -> list[str]:
 
 
 def _default_power(key: str, ctx: dict, turn: int) -> dict:
-    profile = AI_PROFILES.get(key, {})
+    profile = _profile_for(ctx, key)
     nation = _nation(ctx, key)
     wealth = _i(profile.get("wealth", 60), 60)
     population = _i(profile.get("population", 60), 60)
     power = {
         "key": key, "name": nation.get("name", key), "capital": nation.get("capital", key),
+        "home_region": nation.get("region", key), "regions": [], "active": True, "ruler_id": None,
         "treasury": 180 + wealth * 4, "grain": 170 + population * 3, "manpower": 55 + population * 4,
         "population": 150 + population * 8, "infrastructure": max(25, wealth // 2),
         "trade": max(20, wealth), "stability": 65, "war_exhaustion": 0, "inflation": 0.02,
@@ -357,6 +407,7 @@ def _default_power(key: str, ctx: dict, turn: int) -> dict:
         "military_stockpile": 70, "naval_stockpile": 35, "last_build_turn": 0,
         "last_tick_turn": 0, "history": [], "milestones": [], "schema": SCHEMA_VERSION,
     }
+    power["regions"] = _owned_regions_dummy = [str(nation.get("region"))] if nation.get("region") else []
     roster = _roster(ctx, key)
     line = [u for u in roster if not _is_fleet(u) and not _is_artillery(u) and not _is_auxiliary(u)]
     aux = [u for u in roster if _is_auxiliary(u) and not _is_fleet(u)]
@@ -431,6 +482,21 @@ def ensure_state(player: Any, ctx: dict | None = None) -> dict:
                 army[metric] = _clamp(army.get(metric, 75), 0, 100, 75)
             fixed_armies.append(army)
         p["armies"] = fixed_armies
+        nation = _nation(ctx, key)
+        p["home_region"] = str(nation.get("region", p.get("home_region", key)))
+        p["capital"] = str(nation.get("capital", p.get("capital", key)))
+        p["regions"] = _owned_regions(player, key, ctx)
+        p["active"] = bool(p["regions"])
+        ruler = _ruler(player, key, ctx)
+        if ruler:
+            p["ruler_id"] = ruler.get("id")
+            p["ruler_name"] = ruler.get("name")
+            # Правитель влияет на пул командующих, но не заменяет генералов автоматически.
+            if ruler.get("name") and ruler.get("name") not in p.get("commanders", []):
+                p.setdefault("commanders", []).insert(0, str(ruler.get("name")))
+        for army in p["armies"]:
+            if army.get("location") in {None, "", "capital"}: army["location"] = p["capital"]
+            army.setdefault("region", p["home_region"]); army.setdefault("objective_type", None)
         p["schema"] = SCHEMA_VERSION
     state["history"] = [x for x in _list(state.get("history")) if isinstance(x, dict)][-MAX_HISTORY:]
     state["last_tick_turn"] = _i(state.get("last_tick_turn", 0), 0, 0)
@@ -481,7 +547,7 @@ def _tech_category(key: str, tech: dict) -> str:
 def _choose_research(power: dict, key: str, ctx: dict, at_war: bool) -> str | None:
     available = _available_techs(power, ctx)
     if not available: return None
-    profile = AI_PROFILES.get(key, {}); weights = _dict(profile.get("tech")); tree = _dict(ctx.get("TECH_TREE"))
+    profile = _profile_for(ctx, key); weights = _dict(profile.get("tech")); tree = _dict(ctx.get("TECH_TREE"))
     def score(tech_key: str) -> float:
         tech = _dict(tree.get(tech_key)); cat = _tech_category(tech_key, tech)
         value = weights.get(cat, 1.0) * 100
@@ -576,7 +642,7 @@ def _normalize_budget(profile: dict, at_war: bool, naval_need: bool, weak_econom
 
 
 def _economic_tick(player: Any, key: str, power: dict, ctx: dict, at_war: bool) -> dict[str, int]:
-    profile = AI_PROFILES.get(key, {})
+    profile = _profile_for(ctx, key)
     row = _diplomacy_row(player, key)
     religion = RELIGION_POLICIES.get(power.get("religion"), RELIGION_POLICIES["paganism"])
     base_income = 10 + power["population"] // 35 + power["infrastructure"] // 4 + power["trade"] // 5
@@ -668,7 +734,7 @@ def _attach_unit(power: dict, unit: dict, profile: dict, turn: int) -> None:
 
 
 def _production_tick(player: Any, state: dict, key: str, power: dict, ctx: dict, at_war: bool) -> None:
-    turn = _i(getattr(player, "turn", 1), 1); profile = AI_PROFILES.get(key, {})
+    turn = _i(getattr(player, "turn", 1), 1); profile = _profile_for(ctx, key)
     if turn <= power.get("last_build_turn", 0): return
     desired_line = max(2, 2 + power["population"] // 280 + (2 if at_war else 0))
     line_count = sum(1 for u in power["units"] if u.get("branch") == "line")
@@ -828,6 +894,10 @@ def process_turn(player: Any, ctx: dict | None = None) -> dict:
     for key, power in state["powers"].items():
         if power.get("last_tick_turn", 0) >= turn: continue
         power["last_tick_turn"] = turn
+        power["regions"] = _owned_regions(player, key, ctx)
+        power["active"] = bool(power["regions"])
+        if not power["active"]:
+            continue
         row = _diplomacy_row(player, key); at_war = bool(row.get("at_war"))
         strategic = _strategic_state(player, key)
         if strategic:
@@ -847,6 +917,35 @@ def process_turn(player: Any, ctx: dict | None = None) -> dict:
             strategic["naval_power"] = _clamp(naval_power(player, key, ctx) // 2, 0, 100, 0)
             strategic["readiness"] = _clamp(land_power(player, key, ctx) // max(1, len(power["armies"]) * 2), 0, 100, 50)
     return state
+
+
+def armies_at(player: Any, power_key: str, location: str, ctx: dict | None = None) -> list[dict]:
+    power = get_power_state(player, power_key, ctx)
+    return [a for a in _list(power.get("armies")) if isinstance(a, dict) and str(a.get("location")) == str(location) and _i(a.get("available_turn", 0), 0) <= _i(getattr(player, "turn", 1), 1)]
+
+
+def move_army(player: Any, power_key: str, army_id: str, destination: str, ctx: dict | None = None, *, objective: str | None = None, stance: str = "march") -> bool:
+    power = get_power_state(player, power_key, ctx); army = _army(power, army_id)
+    if not army: return False
+    army["location"] = str(destination); army["objective"] = objective; army["stance"] = stance
+    army["available_turn"] = _i(getattr(player, "turn", 1), 1) + 1
+    army["fatigue"] = _clamp(army.get("fatigue", 0) + 8, 0, 100, 0)
+    army["supply"] = _clamp(army.get("supply", 80) - 5, 0, 100, 80)
+    return True
+
+
+def mobilize_emergency_army(player: Any, power_key: str, ctx: dict | None = None, *, location: str | None = None) -> dict | None:
+    ctx = _ctx(ctx); state = ensure_state(player, ctx); power = _dict(state.get("powers", {}).get(str(power_key)))
+    if not power or not power.get("active"): return None
+    if len(_list(power.get("armies"))) >= MAX_ARMIES_PER_POWER or _i(power.get("manpower", 0), 0) < 25 or _i(power.get("treasury", 0), 0) < 80: return None
+    profile = _profile_for(ctx, str(power_key)); army = _new_army(power, profile, _i(getattr(player, "turn", 1), 1))
+    roster = [u for u in _roster(ctx, str(power_key)) if not _is_fleet(u)]
+    if not roster: return None
+    for template in roster[:min(3, len(roster))]:
+        unit = _new_unit(template, _i(getattr(player, "turn", 1), 1)); power.setdefault("units", []).append(unit); army["units"].append(unit["id"])
+    army["location"] = str(location or power.get("capital", "capital")); army["stance"] = "emergency"
+    power["armies"].append(army); power["manpower"] = max(0, _i(power.get("manpower", 0), 0) - 25); power["treasury"] = max(0, _i(power.get("treasury", 0), 0) - 80)
+    return army
 
 
 def _power_detail(ui: UI, player: Any, key: str, power: dict, ctx: dict) -> None:
@@ -888,9 +987,57 @@ def open_menu(player: Any, ctx: dict | None = None) -> None:
             religion = _dict(choices.get(power.get("religion"))).get("name", power.get("religion"))
             rows.append((str(i), power["name"], power["treasury"], power["grain"], len(power["technologies"]), religion, len(power["armies"]), len(power["fleet"]), land_power(player, key, ctx), naval_power(player, key, ctx)))
         ui.table("Державы", ["#", "Держава", "Казна", "Зерно", "Наука", "Религия", "Арм.", "Флот", "Суша", "Море"], rows, "GOLD")
-        print("  1-6. Подробное досье державы")
+        print(f"  1-{len(keys)}. Подробное досье державы")
         print("  Q. Назад")
         valid = [str(i) for i in range(1, len(keys) + 1)] + ["Q"]
         ch = ui.choice("\n  Выбор: ", valid)
         if ch == "Q": return
         key = keys[int(ch) - 1]; _power_detail(ui, player, key, state["powers"][key], ctx)
+
+# ─── PACKAGE II: AUTOMATIC FOREIGN GARRISONS ──────────────────────────────
+_process_turn_package1 = process_turn
+
+
+def _reinforce_one_native_garrison(player: Any, key: str, power: dict, ctx: dict) -> bool:
+    world = ctx.get("WORLD_REGIONS") or WORLD_REGIONS
+    if world is None or not hasattr(world, "ensure_state") or not hasattr(world, "reinforce_ai_garrison"):
+        return False
+    try: state = world.ensure_state(player, ctx)
+    except Exception: return False
+    candidates=[]
+    for pname, region in _dict(state.get("regions")).items():
+        if str(_dict(region).get("native_power")) != str(key): continue
+        capital=str(_dict(region).get("capital",""))
+        for cname, city in _dict(_dict(region).get("cities")).items():
+            if not isinstance(city,dict) or str(city.get("owner")) != str(key): continue
+            g=_dict(city.get("garrison")); strength=_i(g.get("strength",0),0)
+            priority=(40 if str(cname)==capital else 0) + max(0,50-strength)
+            if strength < (65 if str(cname)==capital else 45): candidates.append((priority,str(pname),str(cname)))
+    if not candidates or _i(power.get("treasury",0),0) < 12: return False
+    _,province,city=max(candidates)
+    power["treasury"] = max(0,_i(power.get("treasury",0),0)-12)
+    return bool(world.reinforce_ai_garrison(player,province,city,key,ctx,amount=12))
+
+
+def process_turn(player: Any, ctx: dict | None = None) -> dict:
+    context=_ctx(ctx); state=_process_turn_package1(player,context); turn=_i(getattr(player,"turn",1),1)
+    if _i(state.get("last_garrison_turn",0),0) >= turn: return state
+    state["last_garrison_turn"] = turn
+    for key,power in _dict(state.get("powers")).items():
+        if not isinstance(power,dict) or not power.get("active"): continue
+        if bool(_diplomacy_row(player,key).get("at_war")):
+            _reinforce_one_native_garrison(player,key,power,context)
+    state["version"] = "4.1.0-regional-states-garrisons"
+    return state
+
+# Fast path для боевого цикла: после первичной миграции чтение одной державы
+# не должно нормализовать все 44 государства заново при каждом расчёте силы.
+_get_power_state_full_migration = get_power_state
+
+def get_power_state(player: Any, power_key: str, ctx: dict | None = None) -> dict:
+    state = getattr(player, "ai_civilizations", None)
+    if isinstance(state, dict):
+        powers = state.get("powers")
+        if isinstance(powers, dict) and isinstance(powers.get(str(power_key)), dict):
+            return powers[str(power_key)]
+    return _get_power_state_full_migration(player, power_key, ctx)

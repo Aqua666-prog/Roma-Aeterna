@@ -27,7 +27,7 @@ import textwrap
 import uuid
 from typing import Any
 
-MODULE_VERSION = "4.2.0-bellum-celer"
+MODULE_VERSION = "4.3.0-auxilia-coniugis"
 SCHEMA_VERSION = 2
 MAX_HISTORY = 300
 MAX_LEGIONS_PER_GROUP = 4
@@ -1138,6 +1138,9 @@ def auto_organize(player: Any, ctx: dict | None = None, force: bool = False) -> 
     скрытого штрафа за бесконечно перегруженную единственную армию.
     """
     ctx = _ctx(ctx)
+    current = getattr(player, "army_group_system", None)
+    if not isinstance(current, dict) or "groups" not in current:
+        ensure_state(player, ctx)
     state = _auto_organize_v300(player, ctx, force=force)
     for group in state.get("groups", []):
         _normalize_group_v4(group)
@@ -1182,6 +1185,37 @@ def auto_organize(player: Any, ctx: dict | None = None, force: bool = False) -> 
         _normalize_group_v4(group)
     _validate_assignments(player, state, ctx)
     return state
+
+
+def _coniugis_module(ctx: dict) -> Any:
+    module = ctx.get("AUXILIA_CONIUGIS")
+    if module is not None:
+        return module
+    try:
+        import roma_auxilia_coniugis as module  # type: ignore
+        return module
+    except Exception:
+        return None
+
+
+def _apply_coniugis_power(player: Any, group: dict, result: dict, ctx: dict) -> dict:
+    module = _coniugis_module(ctx)
+    if module is None or not hasattr(module, "group_effects"):
+        return result
+    try:
+        effects = _dict(module.group_effects(player, group, ctx))
+    except Exception:
+        return result
+    if _i(effects.get("corps_count", 0), 0) <= 0:
+        return result
+    for key in ("attack", "defense", "siege", "naval", "land"):
+        pct = _f(effects.get(f"{key}_pct", 0.0), 0.0)
+        result[key] = max(0, int(round(_f(result.get(key, 0), 0.0) * max(0.0, 1.0 + pct))))
+    result["mobility"] = max(0, int(round(_f(result.get("mobility", 0), 0.0) + _f(effects.get("mobility_flat", 0.0), 0.0))))
+    result["readiness"] = _clamp(_i(result.get("readiness", 0), 0) + _i(effects.get("readiness_flat", 0), 0), 0, 100, 0)
+    result["dynastic_corps"] = _i(effects.get("corps_count", 0), 0)
+    result["dynastic_loyalty"] = _i(effects.get("loyalty_min", 100), 100, 0, 100)
+    return result
 
 
 def group_power(player: Any, group_or_id: dict | str, ctx: dict | None = None) -> dict:
@@ -1269,7 +1303,7 @@ def group_power(player: Any, group_or_id: dict | str, ctx: dict | None = None) -
     result["max_command_points"] = _max_command_points(group)
     result["legion_count"] = legion_count
     result["auxilia_count"] = aux_count
-    return result
+    return _apply_coniugis_power(player, group, result, ctx)
 
 
 
@@ -1301,6 +1335,13 @@ def apply_battle_result(
     result["level_before"] = old_level
     result["level_after"] = _i(group.get("level", old_level), old_level) if group else old_level
     result["upgrade_points_gained"] = gained
+    if group:
+        coniugis = _coniugis_module(ctx)
+        if coniugis is not None and hasattr(coniugis, "notify_battle"):
+            try:
+                coniugis.notify_battle(player, group, won, margin, ctx)
+            except Exception:
+                pass
     return result
 
 

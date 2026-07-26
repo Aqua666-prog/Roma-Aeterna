@@ -28,7 +28,18 @@ import time
 import uuid
 from typing import Any
 
-MODULE_VERSION = "2.0.1-chronica-urbis"
+try:
+    from textual.app import App, ComposeResult
+    from textual.containers import Horizontal, Vertical, VerticalScroll
+    from textual.widgets import Button, Static
+    TEXTUAL_ANNALS_AVAILABLE = True
+except Exception:
+    App = object  # type: ignore
+    ComposeResult = object  # type: ignore
+    Horizontal = Vertical = VerticalScroll = Button = Static = None  # type: ignore
+    TEXTUAL_ANNALS_AVAILABLE = False
+
+MODULE_VERSION = "3.0.0-modern-chronicle"
 SCHEMA_VERSION = 3
 MAX_HISTORY = 600
 MAX_EVENTS_PER_TURN = 120
@@ -1003,6 +1014,265 @@ def open_history(player, ctx: dict | None = None) -> None:
             elif pick == "6":
                 settings["journal_limit"] = int(_read_choice(ctx, "  Лимит: ", ["20", "40", "60", "80", "100", "120"]))
 
+
+
+# ─── CHRONICA UI 3.0: современная сенсорная летопись ──────────────────────
+_show_turn_annals_ansi = show_turn_annals
+_show_turn_journal_ansi = show_turn_journal
+_open_history_ansi = open_history
+
+
+def _ui_escape(value: Any) -> str:
+    return _plain(value).replace("[", r"\[")
+
+
+def _severity_color(value: int) -> str:
+    return {1: "#7f93a6", 2: "#49a9e8", 3: "#f0b35a", 4: "#ff8a72", 5: "#ff6b76"}.get(max(1, min(5, _int(value, 1))), "#7f93a6")
+
+
+def _category_color(category: str) -> str:
+    return {
+        "military": "#ff6b76", "naval": "#56c8d8", "barbaricum": "#f0b35a",
+        "diplomacy": "#a98cff", "economy": "#55d6a4", "politics": "#d7b46a",
+        "society": "#78c9ff", "religion": "#c8a7ff", "science": "#56c8d8",
+        "construction": "#d7b46a", "province": "#49a9e8", "disaster": "#ff6b76",
+        "general": "#9baabd",
+    }.get(category, "#9baabd")
+
+
+if TEXTUAL_ANNALS_AVAILABLE:
+    class AnnalsTextualApp(App):
+        TITLE = "ROMA AETERNA — CHRONICA URBIS"
+        CSS = """
+        Screen { background: #071019; color: #dce8f2; }
+        #chronicle-top { height: 4; padding: 0 2; background: #091722; border-bottom: solid #31536d; }
+        #chronicle-title { width: 1fr; height: 100%; content-align: left middle; }
+        #chronicle-meta { width: auto; min-width: 28; height: 100%; text-align: right; content-align: right middle; color: #7f93a6; }
+        #chronicle-nav { height: 3; padding: 0 1; background: #0a141e; border-bottom: solid #24384a; }
+        .chronicle-tab { width: 1fr; min-width: 8; height: 3; margin-right: 1; background: #0e1b27; color: #7f93a6; border: solid #24384a; }
+        .chronicle-tab.-active { background: #173149; color: #78c9ff; border: solid #49a9e8; text-style: bold; }
+        #record-bar { height: 3; padding: 0 1; background: #0e1b27; border-bottom: solid #24384a; }
+        .record-button { width: 13; height: 3; background: #0e1b27; color: #78c9ff; border: solid #24384a; }
+        #record-label { width: 1fr; height: 3; text-align: center; content-align: center middle; color: #dce8f2; }
+        #chronicle-body { height: 1fr; padding: 1 2; scrollbar-color: #49a9e8 #071019; scrollbar-size: 1 1; }
+        #chronicle-content { height: auto; background: #0e1b27; border: solid #24384a; border-top: solid #49a9e8; padding: 1 2; }
+        #settings-actions { display: none; height: 4; padding: 0 1; background: #0a141e; border-top: solid #24384a; }
+        .setting-button { width: 1fr; height: 3; margin-right: 1; background: #0e1b27; color: #dce8f2; border: solid #24384a; }
+        #chronicle-bottom { dock: bottom; height: 4; padding: 0 1; background: #091722; border-top: solid #31536d; }
+        .page-button { width: 13; height: 3; background: #0e1b27; color: #78c9ff; border: solid #24384a; }
+        #page-label { width: 1fr; height: 3; text-align: center; content-align: center middle; color: #7f93a6; }
+        #filter { width: 15; height: 3; margin-left: 1; background: #173149; color: #78c9ff; border: solid #49a9e8; }
+        #chronicle-back { width: 12; height: 3; margin-left: 1; background: #0e1b27; color: #dce8f2; border: solid #24384a; }
+        Screen.-phone #chronicle-top { layout: vertical; height: 6; padding: 0 1; }
+        Screen.-phone #chronicle-title, Screen.-phone #chronicle-meta { width: 100%; height: 3; text-align: left; content-align: left middle; }
+        Screen.-phone #chronicle-nav { height: 6; layout: grid; grid-size: 3 2; grid-columns: 1fr 1fr 1fr; grid-gutter: 0 1; }
+        Screen.-phone #chronicle-body { padding: 1; }
+        Screen.-phone #chronicle-content { padding: 1; }
+        Screen.-phone #record-bar { padding: 0; }
+        Screen.-phone .record-button { width: 10; }
+        Screen.-phone #chronicle-bottom { height: 4; padding: 0; }
+        Screen.-phone .page-button { width: 10; }
+        Screen.-phone #filter { width: 11; margin-left: 0; }
+        Screen.-phone #chronicle-back { width: 9; margin-left: 0; }
+        Screen.-phone #settings-actions { height: 7; layout: grid; grid-size: 2 2; grid-columns: 1fr 1fr; grid-gutter: 0 1; }
+        """
+        BINDINGS = [("q", "back", ""), ("escape", "back", ""), ("left", "older", ""), ("right", "newer", "")]
+
+        VIEWS = [("summary", "СВОДКА"), ("journal", "ЖУРНАЛ"), ("timeline", "ГОДЫ"), ("greats", "ВЕЛИКИЕ"), ("settings", "ОПЦИИ")]
+
+        def __init__(self, player, ctx: dict | None = None, start_view: str = "summary", turn_record: dict | None = None):
+            super().__init__(); self.player = player; self.ctx = ctx or {}; self.state = ensure_state(player)
+            self.history = _list(self.state.get("history")); self.view = start_view if start_view in dict(self.VIEWS) else "summary"
+            self.record_index = len(self.history)-1
+            if turn_record in self.history: self.record_index = self.history.index(turn_record)
+            self.fixed_record = turn_record if isinstance(turn_record, dict) else None
+            self.page = 0; self.category_index = 0; self.categories = [None] + list(CATEGORY_META)
+
+        def compose(self):
+            current = self._record()
+            with Horizontal(id="chronicle-top"):
+                yield Static("[bold #78c9ff]ANNALES IMPERII[/]\n[#7f93a6]CHRONICA URBIS — ARCHIVE NETWORK[/]", id="chronicle-title")
+                yield Static(self._meta_markup(current), id="chronicle-meta")
+            with Horizontal(id="chronicle-nav"):
+                for key, label in self.VIEWS: yield Button(label, id=f"view_{key}", classes="chronicle-tab")
+            with Horizontal(id="record-bar"):
+                yield Button("‹ СТАРШЕ", id="record_older", classes="record-button")
+                yield Static("", id="record-label")
+                yield Button("НОВЕЕ ›", id="record_newer", classes="record-button")
+            with VerticalScroll(id="chronicle-body"):
+                yield Static("", id="chronicle-content")
+            with Horizontal(id="settings-actions"):
+                yield Button("АВТОПОКАЗ", id="set_auto", classes="setting-button")
+                yield Button("ПРИЧИНЫ", id="set_reasons", classes="setting-button")
+                yield Button("ЗНАЧИМОСТЬ", id="set_severity", classes="setting-button")
+                yield Button("РЕЖИМ", id="set_view", classes="setting-button")
+            with Horizontal(id="chronicle-bottom"):
+                yield Button("‹ СТР.", id="page_prev", classes="page-button")
+                yield Static("", id="page-label")
+                yield Button("СТР. ›", id="page_next", classes="page-button")
+                yield Button("ФИЛЬТР", id="filter")
+                yield Button("НАЗАД", id="chronicle-back")
+
+        def on_mount(self): self._apply_layout(); self._refresh()
+        def on_resize(self, event=None): self._apply_layout()
+        def _apply_layout(self):
+            try: width = self.size.width
+            except Exception: width = 80
+            try:
+                self.screen.remove_class("-phone")
+                if width < 78: self.screen.add_class("-phone")
+            except Exception: pass
+
+        def _record(self):
+            if self.fixed_record is not None: return self.fixed_record
+            if not self.history: return None
+            self.record_index = max(0, min(self.record_index, len(self.history)-1)); return self.history[self.record_index]
+        def _meta_markup(self, record):
+            pending = len(_list(self.state.get("pending"))) + (len(_list(self.state.get("current"))) if self.state.get("active") else 0)
+            if record: return f"{record.get('year','?')} AUC  •  TURN {record.get('turn','?')}\n{len(self.history)} YEARS  •  {pending} PENDING"
+            return f"ARCHIVE EMPTY\n0 YEARS  •  {pending} PENDING"
+        def _record_label(self, record):
+            if not record: return "[#7f93a6]ЛЕТОПИСЬ ПУСТА[/]"
+            return f"[#dce8f2 bold]{record.get('year','?')} AUC[/]  [#7f93a6]• ХОД {record.get('turn','?')} • {len(_list(record.get('events')))} записей[/]"
+
+        def _summary_markup(self, record):
+            if not record: return "[#7f93a6]Летописцы ещё не завершили ни одного года.[/]"
+            chronicle = _ui_escape(record.get("chronicle")) or _ui_escape(_build_turn_chronicle(record))
+            highlights = _select_highlights(record, max(3, min(8, _int(self.state["settings"].get("max_summary_events", 5), 5))))
+            lines = ["[#49a9e8 bold]COMMENTARIUS ANNI[/]", "[#7f93a6]сводная историческая запись[/]", "", f"[#dce8f2]{chronicle}[/]", "", "[#78c9ff bold]RES GESTAE  //  ГЛАВНЫЕ ДЕЯНИЯ[/]"]
+            if not highlights: lines.append("[#7f93a6]Отдельных деяний не выделено.[/]")
+            for i,event in enumerate(highlights,1):
+                color=_category_color(str(event.get("category","general"))); narrative=_ui_escape(event.get("narrative")) or _ui_escape(_event_narrative(event))
+                lines.extend(["", f"[{color} bold]{i:02d}  {_ui_escape(event.get('title','Событие'))}[/]", f"[#dce8f2]{narrative}[/]"])
+                if self.state["settings"].get("show_reasons", True):
+                    for reason in _meaningful_reasons(event): lines.append(f"[#7f93a6]    • {_ui_escape(reason.get('label','Обстоятельство'))}{': '+_ui_escape(reason.get('value')) if reason.get('value') is not None else ''}[/]")
+            effects=_compact_effect_lines(record)
+            if effects:
+                lines.extend(["", "[#55d6a4 bold]STATUS REI PUBLICAE[/]"])
+                lines.extend(f"[#dce8f2]{_ui_escape(x)}[/]" for x in effects)
+            return "\n".join(lines)
+
+        def _journal_events(self, record):
+            if not record: return []
+            category=self.categories[self.category_index]
+            minimum=_int(self.state["settings"].get("min_severity",1),1)
+            return [e for e in _list(record.get("events")) if isinstance(e,dict) and _int(e.get("severity",1),1)>=minimum and (category is None or e.get("category")==category)]
+        def _journal_markup(self, record):
+            events=self._journal_events(record); size=4; pages=max(1,(len(events)+size-1)//size); self.page=max(0,min(self.page,pages-1)); shown=events[self.page*size:self.page*size+size]
+            category=self.categories[self.category_index]; label="ВСЕ КАТЕГОРИИ" if category is None else CATEGORY_META.get(category,("",category))[1].upper()
+            lines=[f"[#49a9e8 bold]TABULARIUM IMPERII[/]  [#7f93a6]// {label}[/]", ""]
+            if not shown: lines.append("[#7f93a6]Подходящих записей нет.[/]")
+            for i,event in enumerate(shown,self.page*size+1):
+                sev=_int(event.get("severity",1),1); color=_severity_color(sev); catcolor=_category_color(str(event.get("category","general")))
+                lines.extend([f"[{catcolor} bold]{i:03d}  {_ui_escape(event.get('title','Событие'))}[/]  [{color}]LVL {sev}[/]"])
+                details=_ui_escape(event.get("details"))
+                if details: lines.append(f"[#dce8f2]{details}[/]")
+                chance=event.get("chance"); roll=event.get("roll")
+                if chance is not None: lines.append(f"[#7f93a6]Вероятность {chance}%{'; бросок '+str(roll) if roll is not None else ''}[/]")
+                if self.state["settings"].get("show_reasons",True):
+                    for reason in _meaningful_reasons(event): lines.append(f"[#7f93a6]  • {_ui_escape(reason.get('label','Причина'))}[/]")
+                lines.append("")
+            return "\n".join(lines), pages
+
+        def _timeline_markup(self):
+            records=list(reversed(self.history)); size=5; pages=max(1,(len(records)+size-1)//size); self.page=max(0,min(self.page,pages-1)); shown=records[self.page*size:self.page*size+size]
+            lines=["[#49a9e8 bold]CHRONICA URBIS[/]", "[#7f93a6]последовательность завершённых лет[/]", ""]
+            if not shown: lines.append("[#7f93a6]Годовых записей пока нет.[/]")
+            for record in shown:
+                lines.extend([f"[#78c9ff bold]{record.get('year','?')} AUC[/]  [#7f93a6]TURN {record.get('turn','?')} • {len(_list(record.get('events')))} событий[/]", f"[#dce8f2]{_ui_escape(record.get('chronicle')) or _ui_escape(_build_turn_chronicle(record))}[/]", ""])
+            return "\n".join(lines), pages
+
+        def _greats_markup(self):
+            great=[]
+            for record in self.history:
+                for event in _list(record.get("events")):
+                    if isinstance(event,dict) and (event.get("great") or _int(event.get("severity",1),1)>=5): great.append(event)
+            great=list(reversed(great)); size=4; pages=max(1,(len(great)+size-1)//size); self.page=max(0,min(self.page,pages-1)); shown=great[self.page*size:self.page*size+size]
+            lines=["[#f0b35a bold]ACTA AETERNA[/]", "[#7f93a6]деяния, которым предназначено пережить поколения[/]", ""]
+            if not shown: lines.append("[#7f93a6]Пока ни одно событие не вошло в вечность.[/]")
+            for event in shown:
+                lines.extend([f"[#f0b35a bold]{event.get('year','?')} AUC  •  {_ui_escape(event.get('title','Великое событие'))}[/]", f"[#dce8f2]{_ui_escape(event.get('narrative')) or _ui_escape(_event_narrative(event))}[/]", ""])
+            return "\n".join(lines), pages
+
+        def _settings_markup(self):
+            st=self.state["settings"]
+            return "\n".join(["[#49a9e8 bold]ПАРАМЕТРЫ ЛЕТОПИСИ[/]", "[#7f93a6]нажмите нужную кнопку под текстом[/]", "", f"[#dce8f2]Автопоказ после хода[/]  [{'#55d6a4' if st.get('auto_show',True) else '#ff6b76'} bold]{'ВКЛ' if st.get('auto_show',True) else 'ВЫКЛ'}[/]", f"[#dce8f2]Объяснять причины[/]      [{'#55d6a4' if st.get('show_reasons',True) else '#ff6b76'} bold]{'ДА' if st.get('show_reasons',True) else 'НЕТ'}[/]", f"[#dce8f2]Минимальная значимость[/]  [#f0b35a bold]{st.get('min_severity',1)}/5[/]", f"[#dce8f2]Автоматический экран[/]    [#78c9ff bold]{'ЖУРНАЛ' if st.get('auto_view')=='journal' else 'СВОДКА'}[/]", f"[#dce8f2]Главных деяний в сводке[/] [#78c9ff bold]{st.get('max_summary_events',5)}[/]", "", "[#7f93a6]Настройки сохраняются вместе с состоянием игрока.[/]"])
+
+        def _refresh(self):
+            record=self._record(); pages=1
+            try:
+                self.query_one("#chronicle-meta",Static).update(self._meta_markup(record)); self.query_one("#record-label",Static).update(self._record_label(record))
+            except Exception: pass
+            for key,_ in self.VIEWS:
+                try:
+                    b=self.query_one(f"#view_{key}",Button)
+                    if key==self.view:b.add_class("-active")
+                    else:b.remove_class("-active")
+                except Exception:pass
+            if self.view=="summary": content=self._summary_markup(record)
+            elif self.view=="journal": content,pages=self._journal_markup(record)
+            elif self.view=="timeline": content,pages=self._timeline_markup()
+            elif self.view=="greats": content,pages=self._greats_markup()
+            else: content=self._settings_markup()
+            try:self.query_one("#chronicle-content",Static).update(content)
+            except Exception:pass
+            try:
+                self.query_one("#record-bar").display=self.view in ("summary","journal") and self.fixed_record is None
+                self.query_one("#settings-actions").display=self.view=="settings"
+                self.query_one("#filter",Button).display=self.view=="journal"
+                self.query_one("#page_prev",Button).disabled=self.page<=0
+                self.query_one("#page_next",Button).disabled=self.page>=pages-1
+                self.query_one("#page-label",Static).update(f"[#7f93a6]PAGE {self.page+1}/{pages}[/]")
+                self.query_one("#record_older",Button).disabled=self.record_index<=0
+                self.query_one("#record_newer",Button).disabled=self.record_index>=len(self.history)-1
+                category=self.categories[self.category_index]; self.query_one("#filter",Button).label="ВСЕ" if category is None else CATEGORY_META.get(category,("",category))[1][:10].upper()
+            except Exception:pass
+
+        def on_button_pressed(self,event):
+            bid=event.button.id or ""
+            if bid.startswith("view_"): self.view=bid[5:]; self.page=0; self._refresh()
+            elif bid=="chronicle-back": self.exit(None)
+            elif bid=="record_older" and self.record_index>0: self.record_index-=1; self.page=0; self._refresh()
+            elif bid=="record_newer" and self.record_index<len(self.history)-1: self.record_index+=1; self.page=0; self._refresh()
+            elif bid=="page_prev" and self.page>0: self.page-=1; self._refresh()
+            elif bid=="page_next": self.page+=1; self._refresh()
+            elif bid=="filter": self.category_index=(self.category_index+1)%len(self.categories); self.page=0; self._refresh()
+            elif bid=="set_auto": self.state["settings"]["auto_show"]=not bool(self.state["settings"].get("auto_show",True)); self._refresh()
+            elif bid=="set_reasons": self.state["settings"]["show_reasons"]=not bool(self.state["settings"].get("show_reasons",True)); self._refresh()
+            elif bid=="set_severity": self.state["settings"]["min_severity"]=_int(self.state["settings"].get("min_severity",1),1)%5+1; self._refresh()
+            elif bid=="set_view": self.state["settings"]["auto_view"]="journal" if self.state["settings"].get("auto_view")!="journal" else "chronicle"; self._refresh()
+        def action_back(self): self.exit(None)
+        def action_older(self):
+            if self.record_index>0:self.record_index-=1;self.page=0;self._refresh()
+        def action_newer(self):
+            if self.record_index<len(self.history)-1:self.record_index+=1;self.page=0;self._refresh()
+
+
+def show_turn_annals(player, ctx: dict | None = None, turn_record: dict | None = None, pause: bool = True) -> None:
+    if TEXTUAL_ANNALS_AVAILABLE:
+        try:
+            AnnalsTextualApp(player, ctx, "summary", turn_record).run(); return
+        except Exception:
+            pass
+    return _show_turn_annals_ansi(player, ctx, turn_record, pause)
+
+
+def show_turn_journal(player, ctx: dict | None = None, turn_record: dict | None = None, pause: bool = True) -> None:
+    if TEXTUAL_ANNALS_AVAILABLE:
+        try:
+            AnnalsTextualApp(player, ctx, "journal", turn_record).run(); return
+        except Exception:
+            pass
+    return _show_turn_journal_ansi(player, ctx, turn_record, pause)
+
+
+def open_history(player, ctx: dict | None = None) -> None:
+    if TEXTUAL_ANNALS_AVAILABLE:
+        try:
+            AnnalsTextualApp(player, ctx, "summary").run(); return
+        except Exception:
+            pass
+    return _open_history_ansi(player, ctx)
 
 def _pause(ctx: dict) -> None:
     fn = ctx.get("pause") or ctx.get("rui_pause")

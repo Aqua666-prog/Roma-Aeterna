@@ -387,6 +387,10 @@ def _lift_blockade(state: dict, zone: str | None) -> None:
 
 def _occupy_city(player: Any, state: dict, campaign: dict, ctx: dict, unopposed: bool = False) -> str:
     province = campaign["province"]; city = campaign["city"]; key = campaign["power"]
+    world = ctx.get("WORLD_REGIONS")
+    if world is not None and hasattr(world, "set_city_owner"):
+        try: world.set_city_owner(player, province, city, key, ctx, reason="war_director_foreign_capture")
+        except Exception: pass
     rows = state["occupied_cities"].setdefault(province, {}); existing = _dict(rows.get(city))
     victories = _i(existing.get("victories", 0), 0) + 1
     rows[city] = {"power": key, "since_turn": existing.get("since_turn", _i(getattr(player, "turn", 1), 1)), "victories": victories}
@@ -408,6 +412,10 @@ def _occupy_city(player: Any, state: dict, campaign: dict, ctx: dict, unopposed:
 
 def _recapture_city(player: Any, state: dict, campaign: dict, ctx: dict) -> bool:
     province = campaign["province"]; city = campaign["city"]
+    world = ctx.get("WORLD_REGIONS")
+    if world is not None and hasattr(world, "set_city_owner"):
+        try: world.set_city_owner(player, province, city, "rome", ctx, reason="war_director_roman_recapture")
+        except Exception: pass
     rows = state["occupied_cities"].get(province, {})
     if city in rows:
         del rows[city]
