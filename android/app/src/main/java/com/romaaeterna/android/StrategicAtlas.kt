@@ -74,11 +74,22 @@ internal fun StrategicAtlas(raw: String, onManage: () -> Unit) {
         }
     }
     // Render on a worker; using a bitmap avoids Picture hardware-canvas limitations.
-    val bitmap by produceState<Bitmap?>(null, svg) {
-        value = withContext(Dispatchers.Default) {
-            val result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            SVG.getFromString(svg).renderToCanvas(AndroidCanvas(result))
-            result
+    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var renderError by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(svg, width, height) {
+        renderError = null
+        try {
+            val rendered = withContext(Dispatchers.Default) {
+                val result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                SVG.getFromString(svg).renderToCanvas(AndroidCanvas(result))
+                result
+            }
+            bitmap = rendered
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            bitmap = null
+            renderError = e.message ?: e.javaClass.simpleName
         }
     }
     ElevatedCard(Modifier.fillMaxWidth()) {
@@ -120,6 +131,7 @@ internal fun StrategicAtlas(raw: String, onManage: () -> Unit) {
                         android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
                 }
             }
+            renderError?.let { Text("Ошибка отрисовки: $it", color = MaterialTheme.colorScheme.error) }
             TextButton(onClick = { zoom = 1f; pan = Offset.Zero; selected = null }) { Text("Сбросить вид") }
             val legend = modes.firstOrNull { it.optString("key") == mode }?.optJSONArray("legend")
             if (legend != null) {
