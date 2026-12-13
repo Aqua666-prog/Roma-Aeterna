@@ -57,7 +57,9 @@ private data class Snapshot(
     val hasSave: Boolean = false,
     val stats: Map<String, String> = emptyMap(),
     val sections: List<Section> = emptyList(),
-    val prompt: Prompt? = null
+    val prompt: Prompt? = null,
+    val atlas: String? = null,
+    val mapError: String? = null
 ) {
     companion object {
         fun parse(raw: String): Snapshot {
@@ -78,7 +80,9 @@ private data class Snapshot(
             }
             return Snapshot(obj.optString("phase"), obj.optString("output"),
                 if (obj.isNull("error")) null else obj.optString("error"),
-                obj.optBoolean("hasSave"), stats, sections, prompt)
+                obj.optBoolean("hasSave"), stats, sections, prompt,
+                obj.optJSONObject("atlas")?.toString(),
+                if (obj.isNull("mapError")) null else obj.optString("mapError"))
         }
     }
 }
@@ -214,6 +218,8 @@ private fun RomaScreen(vm: RomaViewModel = viewModel()) {
                         modifier = Modifier.fillMaxWidth()) { Text("Продолжить кампанию") }
                 }
                 "ready" -> {
+                    state.atlas?.let { map -> item { StrategicAtlas(map) { vm.submit("1") } } }
+                    state.mapError?.let { error -> item { Text("Карта недоступна: $error") } }
                     item {
                         Button(onClick = { confirmTurn = true }, modifier = Modifier.fillMaxWidth()) {
                             Text("Завершить ход")
