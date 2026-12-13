@@ -8,7 +8,7 @@ plugins {
 val engineAssets = layout.buildDirectory.dir("generated/engineAssets")
 val bundleEngine by tasks.registering(Zip::class) {
     from(rootProject.projectDir.parentFile) {
-        include("*.py", "*.lua", "*.json", "data/**", "mods/**", "assets/**", "audio/**")
+        include("*.py", "*.lua", "*.json", "data/**", "mods/**", "assets/**", "audio/**", "roma_map/**", "map_data/**")
         exclude("**/__pycache__/**", "**/*.pyc", "**/.git/**", "**/roma_save*.json", "**/roma_settings.json", "**/*.log", "**/*.bak", "**/*.tmp")
     }
     destinationDirectory.set(engineAssets)
@@ -45,6 +45,7 @@ chaquopy {
 }
 
 dependencies {
+    implementation("com.caverock:androidsvg-aar:1.4")
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.compose.material3:material3")
