@@ -3,12 +3,14 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+import sys
 import threading
 import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 BRIDGE = ROOT / "android/app/src/main/python/roma_android_bridge.py"
+sys.path.insert(0, str(BRIDGE.parent))
 spec = importlib.util.spec_from_file_location("roma_android_bridge", BRIDGE)
 bridge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bridge)
@@ -76,6 +78,19 @@ class BridgeTest(unittest.TestCase):
             for name in ("WORLD_REGIONS", "ADVANCED_ECONOMY", "ARMY_GROUPS", "DYNASTIES", "CIVIL_WARS"):
                 self.assertIsNotNone(getattr(session.game, name), name)
             self.assertEqual(session.game.MAP_ENGINE_MODE, "classic")
+            from roma_android_atlas import build_map
+            game = session.game
+            p = game.Player("Roma", "optimates", "normal")
+            p.provinces.append(game.captured_province_copy("Latium"))
+            game.ensure_all_states(p)
+            atlas = build_map(game, p)
+            self.assertEqual(len(atlas["regions"]), 44)
+            self.assertGreater(atlas["height"], 0)
+            self.assertIn("control", {m["key"] for m in atlas["modes"]})
+            latium = next(row for row in atlas["regions"] if row["name"] == "Latium")
+            self.assertEqual(len(latium["cities"]), 15)
+            self.assertGreater(latium["captured"], 0)
+            self.assertTrue(latium["path"].startswith("M"))
 
 
 if __name__ == "__main__":
