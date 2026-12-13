@@ -31,7 +31,10 @@ Minimum Android API: 24. There is no release signing configuration yet.
 - The legacy balance, turn sequence, content and runtime validation are retained.
 - Python Lua fallback is currently used if lupa is unavailable; content parity is not yet demonstrated.
 - Audio assets are bundled but Android-native audio playback is not implemented yet.
-- A graphical map, dedicated subsystem screens, multiple save slots, import/export,
+- A first graphical atlas is now available: native Compose gestures, original
+  projected province paths, original coloring modes, city inspection. Map actions
+  still open the transitional province menu.
+- Dedicated subsystem screens, multiple save slots, import/export,
   lifecycle/turn interruption recovery, device tests and performance validation remain open.
 
 ### Acceptance gates before a stable release
@@ -45,3 +48,13 @@ Minimum Android API: 24. There is no release signing configuration yet.
 7. Provide a reproducible signed release APK.
 
 Desktop main remains untouched. Do not merge this draft as a completed port.
+
+### Rendering dependencies
+
+- [AndroidSVG](https://github.com/BigBadaboom/androidsvg), Apache-2.0,
+  pinned Maven artifact `com.caverock:androidsvg-aar:1.4`. Renders locally generated SVG into a bitmap.
+- [AndroidX](https://github.com/androidx/androidx), Apache-2.0: Compose and path hit testing.
+- Original `roma_map` and `map_data` in this repository: geometry, Mercator projection,
+  game-state overlays and map colors. Geometry is stylized, not historical GIS.
+- No remote tile server or modern political borders are used. MapLibre and Vico are
+  candidates only, not current dependencies.
