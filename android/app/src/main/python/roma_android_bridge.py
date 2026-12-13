@@ -153,7 +153,15 @@ class Session:
         fields = ("name", "year", "turn", "gold", "grain", "glory",
                   "senate_rep", "people_rep", "morale", "unrest", "faith")
         summary = {k: getattr(p, k, None) for k in fields}
-        self.update(phase="ready", player=summary, sections=sections, prompt=None)
+        from roma_android_atlas import build_map
+        try:
+            atlas = build_map(self.game, p)
+            map_error = None
+        except Exception as exc:
+            atlas = None
+            map_error = str(exc)
+        self.update(phase="ready", player=summary, sections=sections, prompt=None,
+                    atlas=atlas, mapError=map_error)
 
     @contextlib.contextmanager
     def engine_io(self):
