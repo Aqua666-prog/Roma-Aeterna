@@ -19926,6 +19926,61 @@ def run_selected_map(player):
 
     return "PROVINCE_MENU"
 
+def initialize_campaign(name_parts, starting_office, faction, patron_deity, command_style, campaign_mandate, first_edict, difficulty):
+    """Create the initial simulation state without terminal input or presentation."""
+    for value, catalog in (
+        (starting_office, STARTING_OFFICES),
+        (patron_deity, ROMAN_PATRON_DEITIES),
+        (command_style, ROMAN_COMMAND_STYLES),
+        (campaign_mandate, ROMAN_CAMPAIGN_MANDATES),
+        (first_edict, ROMAN_FIRST_EDICTS),
+    ):
+        if value not in {row["key"] for row in catalog.values()}:
+            raise ValueError(f"Unknown campaign option: {value}")
+    if faction not in ("optimates", "populares") or difficulty not in DIFFICULTY_PRESETS:
+        raise ValueError("Unknown faction or difficulty")
+    name = name_parts["full"]
+    bonus = DIFFICULTY_PRESETS[difficulty]["starting_gold_bonus"]
+
+    if faction == "populares":
+        p = Player(name, "populares", difficulty)
+        p.people_rep = 70; p.senate_rep = 40
+    else:
+        p = Player(name, "optimates", difficulty)
+        p.senate_rep = 70; p.people_rep = 40
+
+    p.praenomen = name_parts["praenomen"]
+    p.nomen = name_parts["nomen"]
+    p.cognomen = name_parts["cognomen"]
+    p.gens = name_parts["gens"]
+    p.starting_office = starting_office
+    p.office_title = player_office_title(p)
+    p.patron_deity = patron_deity
+    p.command_style = command_style
+    p.campaign_mandate = campaign_mandate
+    p.first_edict = first_edict
+
+    p.gold = max(50, p.gold + bonus)
+
+    # Стартовые провинции
+    p.provinces.append(captured_province_copy("Latium"))
+    p.provinces.append(captured_province_copy("Campania"))
+    ensure_province_details(p)
+    ensure_expansion_state(p)
+    p.metals["iron"] = 3
+    p.metals["copper"] = 2
+    if difficulty == "madness":
+        setup_madness_start(p)
+    else:
+        p.legions.append(Legion("Legio I Romana", quality=4))
+    apply_starting_office(p)
+    apply_session_register(p)
+    refresh_consular_pair(p)
+    ensure_all_states(p)
+    log_event(p, f"Начало игры — {p.name}, {player_office_title(p)} [{DIFFICULTY_PRESETS[difficulty]['label']}]")
+    return p
+
+
 def title_screen():
     rui_screen_start()
     mobile_title_banner()
@@ -19963,46 +20018,12 @@ def title_screen():
 
     diff_ch = choose_roman_difficulty()
     difficulty = {"E": "easy", "N": "normal", "H": "hardcore", "M": "madness"}[diff_ch]
-    bonus = DIFFICULTY_PRESETS[difficulty]["starting_gold_bonus"]
-
-    if fc == "2":
-        p = Player(name, "populares", difficulty)
-        p.people_rep = 70; p.senate_rep = 40
-    else:
-        p = Player(name, "optimates", difficulty)
-        p.senate_rep = 70; p.people_rep = 40
-
-    p.praenomen = name_parts["praenomen"]
-    p.nomen = name_parts["nomen"]
-    p.cognomen = name_parts["cognomen"]
-    p.gens = name_parts["gens"]
-    p.starting_office = starting_office
-    p.office_title = player_office_title(p)
-    p.patron_deity = patron_deity
-    p.command_style = command_style
-    p.campaign_mandate = campaign_mandate
-    p.first_edict = first_edict
-
-    p.gold = max(50, p.gold + bonus)
-
-    # Стартовые провинции
-    p.provinces.append(captured_province_copy("Latium"))
-    p.provinces.append(captured_province_copy("Campania"))
-    ensure_province_details(p)
-    ensure_expansion_state(p)
-    p.metals["iron"] = 3
-    p.metals["copper"] = 2
-    if difficulty == "madness":
-        setup_madness_start(p)
-    else:
-        p.legions.append(Legion("Legio I Romana", quality=4))
-    apply_starting_office(p)
-    apply_session_register(p)
-    refresh_consular_pair(p)
-    ensure_all_states(p)
+    p = initialize_campaign(name_parts, starting_office,
+                            "populares" if fc == "2" else "optimates",
+                            patron_deity, command_style, campaign_mandate,
+                            first_edict, difficulty)
     show_session_register_summary(p)
     pause("Нажмите Enter, чтобы открыть главное меню Республики…")
-    log_event(p, f"Начало игры — {p.name}, {player_office_title(p)} [{DIFFICULTY_PRESETS[difficulty]['label']}]")
     return p
 
 # ─── ГЛАВНЫЙ ЦИКЛ ─────────────────────────────────────────────────────────────
